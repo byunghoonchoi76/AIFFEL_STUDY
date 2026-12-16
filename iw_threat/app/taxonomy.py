@@ -15,10 +15,15 @@ LEGACY_KO = {
     "artillery": "야포", "mlrs": "방사포", "bridging": "도하장비", "engineer": "공병장비",
     "field_hospital": "야전병원", "command_vehicle": "지휘차량", "sam": "지대공미사일", "aaa": "대공포",
     "sof_vehicle": "특수작전부대 차량", "submarine": "잠수함정", "hovercraft": "공기부양정", "fighter": "전투기",
+    "patrol_boat": "경비정", "fast_attack_craft": "고속정·어뢰정", "missile_boat": "유도탄정", "landing_craft": "상륙정",
+    "support_ship": "지원함·수송선", "bomber": "폭격기", "transport_aircraft": "수송기", "helicopter": "헬기",
 }
 LEGACY_GROUP = {"tank": "main_battle_tank", "ifv": "light_armor", "apc": "light_armor", "truck": "logistics",
                 "fuel_truck": "logistics", "artillery": "artillery", "mlrs": "artillery", "bridging": "engineer",
-                "engineer": "engineer", "sam": "air_defense", "aaa": "air_defense", "fighter": "aviation"}
+                "engineer": "engineer", "sam": "air_defense", "aaa": "air_defense", "fighter": "aviation",
+                "submarine": "naval", "hovercraft": "naval", "patrol_boat": "naval", "fast_attack_craft": "naval",
+                "missile_boat": "naval", "landing_craft": "naval", "support_ship": "naval", "bomber": "aviation",
+                "transport_aircraft": "aviation", "helicopter": "aviation"}
 STATE_KO = {"occupied": "점유", "unoccupied": "비점유", "activity": "활동", "no_activity": "활동 없음"}
 SHORT_KO = {"tank_t55": "T-55 계열 전차", "tank_t62_chonma": "천마 전차", "tank_pokpung": "폭풍 전차",
             "tank_songun": "선군 전차", "tank_new_gen": "신형 전차", "truck": "트럭"}

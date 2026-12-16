@@ -38,6 +38,19 @@ def km(geom: dict) -> tuple[float, float]:
     return (max(xs) - min(xs)) * 111.32 * math.cos(math.radians(lat)), (max(ys) - min(ys)) * 110.57
 
 
+def center(geom: dict) -> tuple[float, float]:
+    pts = []
+    def walk(c):
+        if c and isinstance(c[0], (int, float)):
+            pts.append(c)
+        else:
+            for x in c:
+                walk(x)
+    walk(geom["coordinates"])
+    ys, xs = [c[1] for c in pts], [c[0] for c in pts]
+    return round((max(ys) + min(ys)) / 2, 6), round((max(xs) + min(xs)) / 2, 6)
+
+
 def raster_info(tif: Path) -> dict:
     try:
         import rasterio
@@ -117,6 +130,7 @@ def main():
         tifs = sorted(t for t in meta.parent.glob(base + "*.tif") if "udm" not in t.name)
         tif = tifs[0] if tifs else None
         w_km, h_km = km(m["geometry"]) if m.get("geometry") else (None, None)
+        clat, clon = center(m["geometry"]) if m.get("geometry") else ("", "")
         r = {"site": site_of(meta, root), "site_ko": SITE_KO.get(site_of(meta, root), ""),
              "folder": meta.relative_to(root).parts[0], "id": m.get("id", base),
              "acquired": pr.get("acquired", ""), "item_type": pr.get("item_type", ""),
@@ -124,7 +138,7 @@ def main():
              "pixel_resolution": pr.get("pixel_resolution", ""), "cloud_percent": pr.get("cloud_percent", ""),
              "clear_percent": pr.get("clear_percent", ""), "view_angle": round(pr.get("view_angle", 0) or 0, 1),
              "sun_elevation": round(pr.get("sun_elevation", 0) or 0, 1),
-             "extent_km": f"{w_km:.1f}x{h_km:.1f}" if w_km else "", "tif": tif.relative_to(root) if tif else "",
+             "extent_km": f"{w_km:.1f}x{h_km:.1f}" if w_km else "", "center_lat": clat, "center_lon": clon, "tif": tif.relative_to(root) if tif else "",
              "udm2": any("udm2" in t.name for t in meta.parent.glob(base + "*.tif"))}
         if tif:
             r.update(raster_info(tif))
