@@ -24,8 +24,16 @@ def site_of(p: Path, root: Path) -> str:
 
 
 def km(geom: dict) -> tuple[float, float]:
-    xs = [c[0] for ring in geom["coordinates"] for c in ring]
-    ys = [c[1] for ring in geom["coordinates"] for c in ring]
+    pts = []
+    def walk(c):                      # Polygon/MultiPolygon 모두 처리
+        if c and isinstance(c[0], (int, float)):
+            pts.append(c)
+        else:
+            for x in c:
+                walk(x)
+    walk(geom["coordinates"])
+    xs = [c[0] for c in pts]
+    ys = [c[1] for c in pts]
     lat = (max(ys) + min(ys)) / 2
     return (max(xs) - min(xs)) * 111.32 * math.cos(math.radians(lat)), (max(ys) - min(ys)) * 110.57
 
