@@ -216,6 +216,7 @@ def cmd_detect(a):
     out.mkdir(parents=True, exist_ok=True)
     det = OWLv2(device=a.device) if a.model == "owlv2" else SAM3(device=a.device)
     min_px, max_px = a.min_m / 0.5, a.max_m / 0.5            # 0.5m 화소 기준
+    aoi_polys = polys_of(read_geojson(a.aoi.expanduser())) if a.aoi else []
     rows, feats = [], []
     t0 = time.time()
     for k, im in enumerate(imgs, 1):
@@ -234,6 +235,9 @@ def cmd_detect(a):
                 for (c, r), dd in zip(pos, det(batch, a.thr)):
                     raw += [(cl, s, [b[0] + c, b[1] + r, b[2] + c, b[3] + r]) for cl, s, b in dd]
             kept = merge(raw, a.iou, min_px, max_px)
+            if aoi_polys:                                   # 관심 시설 범위(비행장·항만) 안만 남김
+                px = [lonlat_to_px(ds, [q[0] for q in poly], [q[1] for q in poly]) for poly in aoi_polys]
+                kept = [k_ for k_ in kept if any(in_poly((k_[2][0] + k_[2][2]) / 2, (k_[2][1] + k_[2][3]) / 2, pp) for pp in px)]
             for cl, s, (x0, y0, x1, y1) in kept:
                 lon, lat = to_lonlat(ds, [x0, x1, x1, x0, (x0 + x1) / 2], [y0, y0, y1, y1, (y0 + y1) / 2])
                 rows.append({"image_id": im["id"], "site": im["site"], "acquired": im["acquired"], "cls": cl,
@@ -420,6 +424,7 @@ def main():
     d.add_argument("--iou", type=float, default=0.4)
     d.add_argument("--min-m", type=float, default=4, help="최소 크기(m)")
     d.add_argument("--max-m", type=float, default=150, help="최대 크기(m)")
+    d.add_argument("--aoi", type=Path, help="관심 시설 범위 폴리곤 GeoJSON(EPSG:4326). 안쪽 탐지만 남김")
     d.add_argument("--device")
     d.add_argument("--run", help="결과 폴더 이름")
     d.set_defaults(func=cmd_detect)
