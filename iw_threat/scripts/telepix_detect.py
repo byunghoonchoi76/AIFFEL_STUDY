@@ -3,6 +3,7 @@
 탐지 (MS-C931, GPU)
   python telepix_detect.py detect ~/imagery_telepix --model owlv2 --sites sagot goampo gwail
   python telepix_detect.py detect ~/imagery_telepix --model sam3  --sites gwail
+  python telepix_detect.py detect ~/imagery_telepix --model yolo --weights ~/models/rareplanes/rp_y11s/weights/best.pt --tile 640
     → ~/imagery_telepix/_detect/<run>/detections.csv, detections.geojson(QGIS로 열어 확인), run.json
 
 평가 (분석관 정답 필요)
@@ -131,6 +132,25 @@ class OWLv2:
         return dets
 
 
+class YOLODet:
+    """RarePlanes 등으로 학습한 Ultralytics YOLO 가중치 (rareplanes_train.py)."""
+    def __init__(self, weights: Path, device=None):
+        from ultralytics import YOLO
+        self.model = YOLO(str(Path(weights).expanduser()))
+        self.dev = device
+        self.names = {int(k): CLS_ALIAS.get(str(v), str(v)) for k, v in self.model.names.items()}
+
+    def __call__(self, imgs: list[np.ndarray], thr: float):
+        res = self.model.predict([i[..., ::-1].copy() for i in imgs], conf=thr, imgsz=imgs[0].shape[0],
+                                 device=self.dev, verbose=False)          # numpy 입력은 BGR
+        dets = []
+        for r in res:
+            b = r.boxes
+            dets.append([(self.names[int(c)], float(s), xy) for xy, s, c in
+                         zip(b.xyxy.tolist(), b.conf.tolist(), b.cls.tolist())])
+        return dets
+
+
 class SAM3:
     """transformers 의 SAM3 (facebook/sam3, Hugging Face 승인 필요). 텍스트 프롬프트 → 객체 마스크·박스."""
     def __init__(self, name="facebook/sam3", device=None):
@@ -214,7 +234,12 @@ def cmd_detect(a):
     run = a.run or f"{a.model}_t{a.tile}_{time.strftime('%m%d_%H%M')}"
     out = root / "_detect" / run
     out.mkdir(parents=True, exist_ok=True)
-    det = OWLv2(device=a.device) if a.model == "owlv2" else SAM3(device=a.device)
+    if a.model == "yolo":
+        if not a.weights:
+            raise SystemExit("--model yolo 에는 --weights <best.pt> 가 필요합니다")
+        det = YOLODet(a.weights, device=a.device)
+    else:
+        det = OWLv2(device=a.device) if a.model == "owlv2" else SAM3(device=a.device)
     min_px, max_px = a.min_m / 0.5, a.max_m / 0.5            # 0.5m 화소 기준
     aoi_polys = polys_of(read_geojson(a.aoi.expanduser())) if a.aoi else []
     rows, feats = [], []
@@ -412,7 +437,8 @@ def main():
     sp = ap.add_subparsers(required=True)
     d = sp.add_parser("detect", help="학습 없는 탐지")
     d.add_argument("root", type=Path)
-    d.add_argument("--model", choices=["owlv2", "sam3"], default="owlv2")
+    d.add_argument("--model", choices=["owlv2", "sam3", "yolo"], default="owlv2")
+    d.add_argument("--weights", type=Path, help="--model yolo 가중치 (예: ~/models/rareplanes/rp_y11s/weights/best.pt)")
     d.add_argument("--sites", nargs="*", help="예: sagot goampo gwail")
     d.add_argument("--ids", nargs="*", help="영상ID 직접 지정")
     d.add_argument("--all-images", action="store_true", help="판독대상 N 영상도 포함")
