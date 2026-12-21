@@ -60,6 +60,9 @@ class AssessRequest(BaseModel):
     area_id: str
     as_of: datetime
     explain: bool = True          # False: 해설(LLM) 생략 — 날짜별 반복 평가 시 시간 단축
+    # 변화 분석 창 재정의 (기본은 설정값 7일/30일). 위성영상 아카이브처럼 관측 간격이 몇 달~몇 년이면 넓혀서 사용
+    window_days: int | None = Field(None, ge=1, le=3650)
+    baseline_days: int | None = Field(None, ge=1, le=36500)
 
     _tz = field_validator("as_of")(lambda v: to_aware(v))
 
@@ -255,7 +258,8 @@ def delete_keytargets(area_id: str):
 @app.post("/assess")
 def assess(req: AssessRequest):
     d = deps()
-    res = run_assessment(req.area_id, req.as_of, vector=d["vector"], llm=d["llm"], explain=req.explain)
+    res = run_assessment(req.area_id, req.as_of, vector=d["vector"], llm=d["llm"], explain=req.explain,
+                         window_days=req.window_days, baseline_days=req.baseline_days)
     from .analysis.readiness_service import current_readiness
     res["readiness"] = current_readiness(req.area_id, req.as_of)   # 직전 평가 이력 포함 태세 판단 조건(상황 판단 참고)
     return res

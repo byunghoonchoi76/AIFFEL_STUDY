@@ -1,0 +1,199 @@
+"""텔레픽스 판독·탐지 결과 → 시스템 표적 입력 → 날짜별 위협도 평가 (영상 → 징후 → 위협도 연결).
+
+1) 표적 입력 만들기
+  # 분석관 확인 정답(_gt) 기준 — 권장
+  python telepix_assess.py targets ~/imagery_telepix --source confirmed
+  # 모델 자동 탐지(점수 0.6 이상) 기준 — 자동화 수준 비교용
+  python telepix_assess.py targets ~/imagery_telepix --source auto --run ~/imagery_telepix/_detect/ft_v3_gwail --thr 0.6
+    → ~/imagery_telepix/_system/<이름>/targets.json, targets.csv
+
+2) 시스템에 넣고 날짜별 평가 (API 가 떠 있어야 함: docker compose up)
+  python telepix_assess.py assess ~/imagery_telepix/_system/confirmed --api http://localhost:8000
+    → timeline.csv / timeline.txt : 촬영일별 수량, 평시 기준선, 증가량, 발동 징후, 위협 등급
+
+- 지역 = area_id TPX-<지역> (예: TPX-gwail). 같은 지역의 기존 표적은 넣기 전에 지운다.
+- 장비 코드는 --site-equip 로 지정 (기본: gwail=fighter, taetan=aircraft_an2). 기종 분류 전까지는 분석관이 지역별로 지정.
+- 관측 간격이 몇 달~몇 년이라 변화 분석 창을 넓혀 평가한다 (기본 최근 30일 / 평시 3650일).
+- 이전 관측이 --min-baseline(기본 2)회 미만인 날짜는 '기준선 수집'으로 두고 평가하지 않는다 (첫 관측을 증가로 오판 방지).
+- 영상은 입력하지 않는다. 표적 수량·위치·촬영일만 시스템에 들어간다."""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import sys
+import urllib.error
+import urllib.request
+from collections import defaultdict
+from datetime import datetime, timedelta
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+DEFAULT_EQUIP = {"gwail": "fighter", "taetan": "aircraft_an2"}
+
+
+def parse_kv(items, default):
+    out = dict(default)
+    for kv in items or []:
+        k, _, v = kv.partition("=")
+        out[k] = v
+    return out
+
+
+def cmd_targets(a):
+    root = a.root.expanduser().resolve()
+    inv = {r["id"]: r for r in csv.DictReader((root / "_inventory" / "inventory.csv").open(encoding="utf-8-sig"))}
+    equip = parse_kv(a.site_equip, DEFAULT_EQUIP)
+    obs = defaultdict(list)                              # 영상ID → [(lon, lat)]
+    if a.source == "confirmed":
+        gt = (a.gt or root / "_gt").expanduser().resolve()
+        for p in sorted(gt.glob("*.geojson")):
+            if p.stem not in inv:
+                continue
+            g = json.loads(p.read_text(encoding="utf-8"))
+            obs[p.stem] = [tuple(f["geometry"]["coordinates"][:2]) for f in g.get("features", [])
+                           if f.get("geometry", {}).get("type") == "Point"
+                           and str((f.get("properties") or {}).get("cls") or "aircraft") in ("aircraft", "fighter", "aircraft_an2",
+                                                                                               "transport_aircraft", "bomber")]
+            obs.setdefault(p.stem, [])                   # 빈 파일 = 0대 (관측했고 없었음)
+    else:
+        if not a.run:
+            raise SystemExit("--source auto 에는 --run <탐지 결과 폴더> 가 필요합니다")
+        run = a.run.expanduser().resolve()
+        rj = run / "run.json"
+        ran = json.loads(rj.read_text(encoding="utf-8")).get("image_ids") if rj.exists() else None
+        for i in ran or []:
+            obs[i] = []
+        for r in csv.DictReader((run / "detections.csv").open(encoding="utf-8-sig")):
+            if r["cls"] == "aircraft" and float(r["score"]) >= a.thr:
+                obs[r["image_id"]].append((float(r["lon"]), float(r["lat"])))
+            else:
+                obs.setdefault(r["image_id"], [])
+    # 같은 지역·같은 날 여러 장(분할 영상)은 수량이 가장 많은 한 장만
+    best = {}
+    for iid, pts in obs.items():
+        r = inv[iid]
+        key = (r["site"], r["acquired"][:10])
+        if key not in best or len(pts) > len(obs[best[key]]):
+            best[key] = iid
+    rows = []
+    for (site, date), iid in sorted(best.items()):
+        if a.sites and site not in a.sites:
+            continue
+        pts = obs[iid]
+        r = inv[iid]
+        lon = sum(p[0] for p in pts) / len(pts) if pts else float(r.get("center_lon") or 0) or None
+        lat = sum(p[1] for p in pts) / len(pts) if pts else float(r.get("center_lat") or 0) or None
+        rows.append({"area_id": f"TPX-{site}", "observed_at": r["acquired"].replace("Z", "+00:00"),
+                     "equipment_type": equip.get(site, "fighter"), "count": len(pts),
+                     "lon": round(lon, 6) if lon else None, "lat": round(lat, 6) if lat else None,
+                     "image_ref": f"telepix:{iid}", "sar_verified": None})
+    name = a.name or a.source
+    out = root / "_system" / name
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "targets.json").write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding="utf-8")
+    with (out / "targets.csv").open("w", encoding="utf-8-sig", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]) if rows else ["area_id"])
+        w.writeheader()
+        w.writerows(rows)
+    (out / "meta.json").write_text(json.dumps({"source": a.source, "run": str(a.run or ""), "thr": a.thr,
+                                               "site_equip": equip}, ensure_ascii=False, indent=1), encoding="utf-8")
+    for r in rows:
+        print(f"  {r['area_id']:11} {r['observed_at'][:10]}  {r['equipment_type']:13} {r['count']:>3}대  ({r['image_ref']})")
+    print(f"\n표적 기록 {len(rows)}건 → {out}/targets.json, targets.csv")
+
+
+def http(method, url, body=None):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method, headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=600) as r:
+            return json.loads(r.read() or b"null")
+    except urllib.error.HTTPError as e:
+        raise SystemExit(f"{method} {url} 실패: {e.code} {e.read()[:300]!r}")
+    except urllib.error.URLError as e:
+        raise SystemExit(f"API 에 연결할 수 없습니다 ({url}): {e.reason}  — docker compose up 으로 API 를 먼저 띄우세요")
+
+
+def cmd_assess(a):
+    d = a.dir.expanduser().resolve()
+    rows = json.loads((d / "targets.json").read_text(encoding="utf-8"))
+    api = a.api.rstrip("/")
+    http("GET", f"{api}/health")
+    by_area = defaultdict(list)
+    for r in rows:
+        by_area[r["area_id"]].append(r)
+    lines, out = [], []
+    for area, rs in sorted(by_area.items()):
+        http("DELETE", f"{api}/targets?area_id={area}")
+        http("POST", f"{api}/targets", rs)
+        lines.append(f"\n[{area}] 표적 {len(rs)}건 입력 · 변화 창 최근 {a.window_days}일 / 평시 {a.baseline_days}일")
+        lines.append("  촬영일       수량  평시  증가   z    발동 징후                      → 위협 등급(점수)  최상위 가설")
+        seen = []
+        for r in sorted(rs, key=lambda x: x["observed_at"]):
+            t = datetime.fromisoformat(r["observed_at"])
+            prior = [p for p in seen if t - timedelta(days=a.window_days + a.baseline_days) < p <= t - timedelta(days=a.window_days)]
+            seen.append(t)
+            if len(prior) < a.min_baseline:           # 평시 기준선이 없으면 '첫 관측 = 증가'로 오판하므로 평가 생략
+                lines.append(f"  {r['observed_at'][:10]}  {r['count']:>4}   기준선 수집 (이전 관측 {len(prior)}회 < {a.min_baseline}) — 평가 생략")
+                out.append({"area_id": area, "date": r["observed_at"][:10], "equipment": r["equipment_type"], "count": r["count"],
+                            "baseline": None, "baseline_obs": len(prior), "delta": None, "zscore": None, "imint_indicators": "",
+                            "grade": "기준선 수집", "threat_score": None, "top_hypothesis": None, "probability": None,
+                            "image_ref": r["image_ref"]})
+                continue
+            as_of = (datetime.fromisoformat(r["observed_at"]) + timedelta(hours=1)).isoformat()
+            res = http("POST", f"{api}/assess", {"area_id": area, "as_of": as_of, "explain": False,
+                                                 "window_days": a.window_days, "baseline_days": a.baseline_days})
+            ch = next((c for c in res.get("changes", []) if c["equipment_type"] == r["equipment_type"]), {})
+            fired = sorted({e["indicator_id"] for e in res.get("evidence", []) if e.get("source_type") == "IMINT"})
+            row = {"area_id": area, "date": r["observed_at"][:10], "equipment": r["equipment_type"], "count": r["count"],
+                   "baseline": ch.get("baseline_level"), "baseline_obs": ch.get("baseline_obs"), "delta": ch.get("delta"),
+                   "zscore": ch.get("zscore"), "imint_indicators": " ".join(fired), "grade": res.get("grade"),
+                   "threat_score": res.get("threat_score"), "top_hypothesis": res.get("top_hypothesis"),
+                   "probability": res.get("probability"), "image_ref": r["image_ref"]}
+            out.append(row)
+            z = "-" if row["zscore"] is None else f"{row['zscore']:.1f}"
+            b = "-" if row["baseline"] is None or not row["baseline_obs"] else f"{row['baseline']:g}"
+            dl = "-" if row["delta"] is None or not row["baseline_obs"] else f"{row['delta']:+g}"
+            ts = row["threat_score"]
+            lines.append(f"  {row['date']}  {row['count']:>4}  {b:>4}  {dl:>4}  {z:>4}   {(row['imint_indicators'] or '-'):<30} "
+                         f"→ {row['grade']} ({ts if ts is None else round(ts, 2)})  {row['top_hypothesis']} {row['probability'] and round(row['probability'], 2)}")
+    txt = "\n".join(lines)
+    print(txt)
+    (d / "timeline.txt").write_text(txt, encoding="utf-8")
+    with (d / "timeline.csv").open("w", encoding="utf-8-sig", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(out[0]) if out else ["area_id"])
+        w.writeheader()
+        w.writerows(out)
+    print(f"\n저장: {d}/timeline.txt, timeline.csv")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = ap.add_subparsers(required=True)
+    t = sp.add_parser("targets", help="정답/탐지 → 표적 입력")
+    t.add_argument("root", type=Path)
+    t.add_argument("--source", choices=["confirmed", "auto"], default="confirmed",
+                   help="confirmed: 분석관 확인 정답(_gt) / auto: 모델 탐지(점수 기준)")
+    t.add_argument("--run", type=Path, help="--source auto 일 때 탐지 결과 폴더")
+    t.add_argument("--thr", type=float, default=0.6)
+    t.add_argument("--gt", type=Path)
+    t.add_argument("--sites", nargs="*")
+    t.add_argument("--site-equip", nargs="*", help="지역별 장비 코드, 예: gwail=fighter taetan=aircraft_an2")
+    t.add_argument("--name", help="출력 폴더 이름 (기본: confirmed / auto)")
+    t.set_defaults(func=cmd_targets)
+    s = sp.add_parser("assess", help="API 에 넣고 날짜별 평가")
+    s.add_argument("dir", type=Path, help="targets.json 이 있는 폴더")
+    s.add_argument("--api", default="http://localhost:8000")
+    s.add_argument("--window-days", type=int, default=30)
+    s.add_argument("--baseline-days", type=int, default=3650)
+    s.add_argument("--min-baseline", type=int, default=2, help="평가 전에 필요한 이전 관측 횟수 (그 전까지는 기준선 수집)")
+    s.set_defaults(func=cmd_assess)
+    a = ap.parse_args()
+    a.func(a)
+
+
+if __name__ == "__main__":
+    main()

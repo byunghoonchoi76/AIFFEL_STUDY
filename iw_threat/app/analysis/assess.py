@@ -214,9 +214,13 @@ def commander_requirements(result, kt_acts: list[dict], s) -> dict:
                 for a in kt_acts], "basis": req.get("version")}
 
 
-def run_assessment(area_id: str, as_of: datetime, *, vector=None, llm=None, explain: bool = True) -> dict:
+def run_assessment(area_id: str, as_of: datetime, *, vector=None, llm=None, explain: bool = True,
+                   window_days: int | None = None, baseline_days: int | None = None) -> dict:
     t0 = time.perf_counter()
     s = get_settings()
+    over = {k: v for k, v in (("window_days", window_days), ("baseline_days", baseline_days)) if v}
+    if over:                                   # 요청별 변화 분석 창 (설정 객체는 공유 캐시라 복사본에만 적용)
+        s = s.model_copy(update=over)
     as_of = to_aware(as_of)
     catalog, grading = load_catalog(s.indicators_path), load_grading(s.grading_path)
 
