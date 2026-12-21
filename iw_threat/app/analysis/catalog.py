@@ -26,6 +26,10 @@ class Indicator:
     min_units: int = 0
     direction: str = "increase"           # decrease: 수량 감소가 징후 (예: 잠수함·공기부양정 기지 이탈)
     min_drop_ratio: float = 0.0           # decrease일 때 평시 대비 감소율 하한 (예: 0.5 = 50% 이상 이탈)
+    weak_drop_ratio: float | None = None  # decrease 단계 판정: 이 비율 이상 ~ min_drop_ratio 미만 → 약한 신호
+    strong_drop_ratio: float | None = None  # 이 비율 이상 → 강한 징후 (가중 배율 strong_scale, 최대 1로 제한)
+    strong_scale: float = 1.5
+    strong_note: str = ""                 # 강한 징후 근거 문구 (예: 2015.8 사례 수준)
 
 
 @dataclass(frozen=True)
@@ -125,6 +129,9 @@ def load_catalog(path: str | Path) -> Catalog:
                 sync_of=i.get("sync_of"), min_units=int(i.get("min_units", 0)),
                 discount_factor=float(i.get("discount_factor", 0.0)),
                 direction=str(i.get("direction", "increase")), min_drop_ratio=float(i.get("min_drop_ratio", 0.0)),
+                weak_drop_ratio=float(i["weak_drop_ratio"]) if i.get("weak_drop_ratio") is not None else None,
+                strong_drop_ratio=float(i["strong_drop_ratio"]) if i.get("strong_drop_ratio") is not None else None,
+                strong_scale=float(i.get("strong_scale", 1.5)), strong_note=str(i.get("strong_note", "")),
             )
             for i in h["indicators"]
         )

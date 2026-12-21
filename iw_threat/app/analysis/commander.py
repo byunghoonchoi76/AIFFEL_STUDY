@@ -67,11 +67,11 @@ def target_activity(targets: list[KeyTarget], changes: list, points: list[dict],
         if t.unit_name:
             for c in changes:
                 departed = (c.equipment_type in DEPART_EQ and c.baseline_obs >= 3 and c.baseline_level > 0
-                            and (c.baseline_level - c.recent_mean) / c.baseline_level >= 0.4)   # 기지 이탈
+                            and (c.baseline_level - c.departure_level) / c.baseline_level >= 0.4)   # 기지 이탈
                 if c.unit_name == t.unit_name and t.wants(c.equipment_type) and (departed or c.delta > 0 and
                         (c.ratio is None or c.ratio >= 1.3 or (c.zscore or 0) >= 2)):
                     hits.append({"equipment": c.equipment_type, "baseline": c.baseline_level,
-                                 "recent": round(c.recent_mean, 1) if departed else c.recent_level,
+                                 "recent": round(c.departure_level, 1) if departed else c.recent_level,
                                  "latest_at": c.latest_at, "refs": c.refs, "basis": "부대·기지 이탈" if departed else "부대"})
         if t.lat is not None and t.lon is not None:
             near = [p for p in points if p.get("lat") is not None and t.wants(p["equipment_type"])

@@ -126,11 +126,27 @@ def http(method, url, body=None):
         raise SystemExit(f"API 에 연결할 수 없습니다 ({url}): {e.reason}  — docker compose up 으로 API 를 먼저 띄우세요")
 
 
+def wait_api(api, tries=24, delay=5):
+    """API 컨테이너가 막 다시 빌드돼 뜨는 중이면 최대 2분 기다림."""
+    import time
+    for i in range(tries):
+        try:
+            with urllib.request.urlopen(f"{api}/health", timeout=10) as r:
+                if r.status == 200:
+                    return
+        except (urllib.error.URLError, ConnectionError, TimeoutError, OSError):
+            pass
+        if i == 0:
+            print("API 준비 대기 중… (최대 2분)", flush=True)
+        time.sleep(delay)
+    raise SystemExit(f"API 가 응답하지 않습니다 ({api}/health). docker compose ps / docker compose logs --tail 50 api 확인")
+
+
 def cmd_assess(a):
     d = a.dir.expanduser().resolve()
     rows = json.loads((d / "targets.json").read_text(encoding="utf-8"))
     api = a.api.rstrip("/")
-    http("GET", f"{api}/health")
+    wait_api(api)
     by_area = defaultdict(list)
     for r in rows:
         by_area[r["area_id"]].append(r)

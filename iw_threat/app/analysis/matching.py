@@ -42,15 +42,26 @@ def match_imagery(changes: list[Change], catalog: Catalog, grading: Grading,
             if not (match_keys(ch.equipment_type) & set(ind.equipment)):
                 continue
             if ind.direction == "decrease":                 # 기지 이탈: 최근 평균이 평시 대비 크게 감소
-                drop = ch.baseline_level - ch.recent_mean
-                if ch.baseline_obs >= 3 and ch.baseline_level > 0 and drop >= max(1, ind.min_delta) \
-                        and drop / ch.baseline_level >= ind.min_drop_ratio:
-                    out.append(Evidence(
-                        indicator_id=ind.id, source_type="IMINT", source_key=source_key, reliability=rel, credibility=cred,
-                        observed_at=ch.latest_at, ref=f"targets:{ch.equipment_type}:{','.join(map(str, ch.refs))}",
-                        quote=f"영상 판독 {equip_ko(ch.equipment_type)} 평시(중앙값) {_fmt(ch.baseline_level)} → 최근 평균 {ch.recent_mean:g} "
-                              f"(기지 이탈률 {drop / ch.baseline_level:.0%})" + (f" [{ch.unit_name}]" if ch.unit_name else ""),
-                        unit_key=ch.unit_key))
+                level = ch.departure_level
+                drop = ch.baseline_level - level
+                if not (ch.baseline_obs >= 3 and ch.baseline_level > 0 and drop >= 1):
+                    continue
+                ratio = drop / ch.baseline_level
+                # 단계 판정: 약한 신호(weak~min) / 충족(min~strong) / 강한 징후(strong 이상)
+                if ind.strong_drop_ratio is not None and ratio >= ind.strong_drop_ratio and drop >= max(1, ind.min_delta):
+                    scale, tag = ind.strong_scale, f" — 대규모 이탈{(' (' + ind.strong_note + ')') if ind.strong_note else ''}"
+                elif ratio >= ind.min_drop_ratio and drop >= max(1, ind.min_delta):
+                    scale, tag = 1.0, ""
+                elif ind.weak_drop_ratio is not None and ratio >= ind.weak_drop_ratio:
+                    scale, tag = float(catalog.weak.get("scale", 0.5)), " — 약한 신호"
+                else:
+                    continue
+                out.append(Evidence(
+                    indicator_id=ind.id, source_type="IMINT", source_key=source_key, reliability=rel, credibility=cred,
+                    observed_at=ch.latest_at, ref=f"targets:{ch.equipment_type}:{','.join(map(str, ch.refs))}",
+                    quote=f"영상 판독 {equip_ko(ch.equipment_type)} 평시(중앙값) {_fmt(ch.baseline_level)} → 최근 {_fmt(level)} "
+                          f"(기지 이탈률 {ratio:.0%}{tag})" + (f" [{ch.unit_name}]" if ch.unit_name else ""),
+                    scale=scale, unit_key=ch.unit_key))
                 continue
             th = catalog.threshold(ind, ch.echelon if ch.unit_key else None)
             # [임시 기준 — 전투서열 미적재 시] 지역 단위 변화는 평시 규모 대비 비율로 임계값 하한을 둔다.

@@ -31,6 +31,12 @@ class Change:
     baseline_sd: float = 0.0           # 기준기간 수량 표준편차 (판독 오차·평시 변동폭)
     recent_mean: float = 0.0           # 최근 창 관측 수량 평균
     recent_n: int = 0                  # 최근 창 관측 횟수
+    last2_mean: float | None = None    # 최근 2회 관측 평균 (기지 이탈처럼 창 끝에서 급변하는 감소 판정용, 1회뿐이면 None)
+
+    @property
+    def departure_level(self) -> float:
+        """기지 이탈 판정 수준: 최근 2회 관측 평균과 창 평균 중 작은 값 (단일 영상 결측은 이탈로 보지 않음)."""
+        return min(self.recent_mean, self.last2_mean) if self.last2_mean is not None else self.recent_mean
 
     @property
     def zscore(self) -> float | None:
@@ -52,6 +58,11 @@ class Change:
     def ratio(self) -> float | None:
         """평시 대비 배수 (평시 평균이 0이면 None)."""
         return round(self.recent_level / self.baseline_level, 1) if self.baseline_level > 0 else None
+
+
+def _last2(recent: list[TargetRow]) -> float | None:
+    rs = sorted(recent, key=lambda r: r.observed_at)
+    return round((rs[-1].count + rs[-2].count) / 2, 2) if len(rs) >= 2 else None
 
 
 def noise_sd(counts: list[int]) -> float:
@@ -89,6 +100,7 @@ def detect_changes(rows: list[TargetRow], as_of: datetime, window_days: int = 7,
             latest_at=max(r.observed_at for r in recent),
             refs=[r.id for r in recent], baseline_obs=len(base),
             recent_mean=round(sum(r.count for r in recent) / len(recent), 2), recent_n=len(recent),
+            last2_mean=_last2(recent),
             baseline_sd=noise_sd(base),
         ))
     out.sort(key=lambda c: c.delta, reverse=True)
