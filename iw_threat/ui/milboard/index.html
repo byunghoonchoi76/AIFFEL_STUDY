@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>상황판 지도</title>
+<link rel="stylesheet" href="vendor/leaflet.css">
+<style>
+  :root { --sea: #dfe9f1; --land: #f4f1ea; --edge: #9aa5ae; --nk: #efe6dc; --ink: #1f2a33; --muted: #5d6b76; }
+  html, body { margin: 0; height: 100%; font-family: "Pretendard", "Noto Sans KR", "Malgun Gothic", sans-serif; color: var(--ink); }
+  #wrap { position: relative; height: 100%; }
+  #map { position: absolute; inset: 0; background: var(--sea); border-radius: 8px; }
+  #info { position: absolute; left: 10px; bottom: 10px; z-index: 500; background: rgba(255,255,255,.92); border: 1px solid #c9d2d9;
+          border-radius: 6px; padding: 4px 8px; font-size: 12px; color: var(--muted); }
+  #legend { position: absolute; right: 10px; top: 10px; z-index: 500; background: rgba(255,255,255,.94); border: 1px solid #c9d2d9;
+            border-radius: 6px; padding: 6px 9px; font-size: 12px; line-height: 1.6; max-width: 230px; }
+  #legend .row { display: flex; align-items: center; gap: 6px; }
+  #legend .sw { width: 22px; display: inline-flex; justify-content: center; }
+  .sym { background: none; border: none; }
+  .sym.est svg { opacity: .42; filter: grayscale(.3); }
+  .sym.est::after { content: "추정"; position: absolute; left: 50%; bottom: -13px; transform: translateX(-50%);
+                    font-size: 10px; color: #8a5a00; background: rgba(255,248,225,.9); padding: 0 3px; border-radius: 3px; white-space: nowrap; }
+  .agg { background: rgba(255,255,255,.92); border: 1.5px dashed #c0392b; color: #922b21; border-radius: 10px;
+         padding: 1px 7px; font-size: 11px; white-space: nowrap; cursor: pointer; transform: translate(-50%, -50%); display: inline-block; }
+  .tgt { transform: translate(-50%, -50%); display: inline-flex; align-items: center; justify-content: center; border-radius: 50%;
+         background: rgba(41,128,185,.18); border: 1.5px solid #2471a3; color: #1b4f72; font-size: 10px; font-weight: 600; }
+  .tgt.unk { background: rgba(127,140,141,.18); border-color: #7f8c8d; color: #4d5656; }
+  .tlabel { transform: translate(-50%, 0); white-space: nowrap; font-size: 11px; color: #1b4f72; background: rgba(255,255,255,.85);
+            padding: 0 4px; border-radius: 3px; display: inline-block; }
+  .estar { transform: translate(-50%, -50%); font-size: 20px; color: #e67e22; text-shadow: 0 0 2px #fff; }
+  .leaflet-popup-content { font-size: 12.5px; line-height: 1.5; margin: 9px 12px; }
+  .leaflet-popup-content b { font-size: 13px; }
+  .muted { color: var(--muted); }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="map"></div>
+  <div id="info"></div>
+  <div id="legend"></div>
+</div>
+<script src="vendor/leaflet.js"></script>
+<script src="vendor/milsymbol.js"></script>
+<script src="board.js"></script>
+</body>
+</html>

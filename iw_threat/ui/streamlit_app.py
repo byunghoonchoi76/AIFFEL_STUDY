@@ -105,6 +105,12 @@ def load_result_file(raw: bytes, base: Path | None = None) -> dict:
         rows = list(csv.DictReader(io.StringIO((base / "orbat_records.csv").read_text(encoding="utf-8-sig"))))
         data["garrisons"] = [{"name": r["unit_raw"], "echelon": r["echelon"], "lat": float(r["lat"]), "lon": float(r["lon"]),
                               "radius_m": radius_for(r["echelon"] or None, 1)} for r in rows if r.get("lat")]
+        # 상황판 지도용: 좌표 없는 부대도 포함 (상급·예하 관계로 위치 추정)
+        data["units"] = [{"name": r["unit_raw"], "key": r.get("unit_key") or r["unit_raw"], "echelon": r["echelon"],
+                          "parent": r.get("parent_raw") or None, "parent_key": r.get("parent_key") or None,
+                          "lat": float(r["lat"]) if r.get("lat") else None, "lon": float(r["lon"]) if r.get("lon") else None,
+                          "location_type": r.get("location_type") or None,
+                          "radius_m": radius_for(r["echelon"] or None, 1) if r.get("lat") else None} for r in rows]
     return data
 
 
@@ -155,6 +161,7 @@ with st.sidebar:
                     d["history"] = api_get("/assessments/history", area_id=area, as_of=as_of)
                     d["points"] = api_get("/targets/recent", area_id=area, as_of=as_of)
                     d["garrisons"] = api_get("/orbat/garrisons")
+                    d["units"] = api_get("/orbat/units")
                 except Exception as e:  # noqa: BLE001
                     st.warning(f"부가 정보 조회 실패: {e}")
                 st.session_state["data"] = d
@@ -338,9 +345,18 @@ with tabs[1]:
 with tabs[2]:
     if data.get("points") or data.get("garrisons"):
         st.markdown("<div class='sec'>상황도 — 표적·주둔지·부대 식별</div>", unsafe_allow_html=True)
-        st.plotly_chart(viz.situation_map(data.get("points", []), data.get("garrisons", []), A.get("unit_estimates", [])),
-                        use_container_width=True, config={"displayModeBar": False})
-        st.caption("배경지도 없이 좌표 평면에 표시(오프라인). 실증 시 부대 보유 지도 체계와 연동")
+        units = data.get("units") or [{"name": g["name"], "echelon": g.get("echelon"), "parent_key": g.get("parent_key"),
+                                       "lat": g["lat"], "lon": g["lon"], "radius_m": g.get("radius_m")} for g in data.get("garrisons", [])]
+        pts = [{**p, "label": name_ko(p["equipment_type"])} for p in data.get("points", [])]
+        try:
+            from ui.milboard import situation_board
+            situation_board(units, pts, A.get("unit_estimates", []), height=580, key="milboard")
+            st.caption("MIL-STD-2525 부호 · 확대할수록 예하 제대가 펼쳐짐(점선 묶음을 누르면 확대) · 좌표 없는 부대는 상급·예하 위치로 흐리게 추정 · "
+                       "부호·표적을 누르면 상세. 배경지도는 동봉 자료(인터넷 불필요)")
+        except Exception as e:  # noqa: BLE001  상황판을 못 띄우면 기존 좌표 평면도
+            st.plotly_chart(viz.situation_map(data.get("points", []), data.get("garrisons", []), A.get("unit_estimates", [])),
+                            use_container_width=True, config={"displayModeBar": False})
+            st.caption(f"상황판 지도를 불러오지 못해 좌표 평면에 표시했습니다 ({e})")
     judged = {}
     for e in evidence:
         if e["ref"].startswith("targets:"):

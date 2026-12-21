@@ -289,6 +289,19 @@ def orbat_garrisons():
                             FROM orbat_garrisons g JOIN orbat_units u USING (unit_key)""").fetchall()
 
 
+@app.get("/orbat/units")
+def orbat_units():
+    """상황판 지도용 부대 목록: 좌표가 없는 부대도 포함(화면에서 상급·예하 위치로 추정)."""
+    from .orbat import store as orbat_store
+    if not orbat_store.has_data():
+        return []
+    with pg.conn() as c:
+        return c.execute("""SELECT DISTINCT ON (u.unit_key) u.unit_key AS key, u.name, u.echelon, u.parent_key,
+                                   g.location_type, g.radius_m, ST_Y(g.geom) AS lat, ST_X(g.geom) AS lon
+                            FROM orbat_units u LEFT JOIN orbat_garrisons g USING (unit_key)
+                            ORDER BY u.unit_key, g.radius_m NULLS LAST""").fetchall()
+
+
 @app.get("/assessments/history")
 def assessment_history(area_id: str, as_of: datetime, days: int = 30):
     """추이 차트용: 기준 시각별 최신 평가의 가설 확률·등급·신뢰도."""
