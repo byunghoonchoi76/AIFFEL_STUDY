@@ -132,6 +132,11 @@ def cmd_build(a):
         for iid, v in m.items():
             if v is not None or iid not in miss:
                 miss[iid] = v
+    auto = defaultdict(list)   # 자동 오답: 정답이 완전한 영상에서 정답 점이 없는 고득점 탐지 (예: 행군 중인 병력 대열)
+    for run in [r.expanduser().resolve() for r in (a.auto_neg or [])]:
+        for r in csv.DictReader((run / "detections.csv").open(encoding="utf-8-sig")):
+            if float(r["score"]) >= a.auto_neg_thr:
+                auto[r["image_id"]].append(tuple(float(r[k]) for k in ("x0", "y0", "x1", "y1")))
     ids = sorted(set(boxes) | {p.stem for p in gt_dir.glob("*.geojson") if p.stem in inv},
                  key=lambda i: inv[i]["acquired"])
     def site_val(spec, site, default):
@@ -154,11 +159,20 @@ def cmd_build(a):
         j = boxes.get(iid, {"O": [], "X": [], "?": []})
         pos, neg, unk = (list(dict.fromkeys(tuple(round(v) for v in b) for b in j[k])) for k in ("O", "X", "?"))
         with rasterio.open(root / r_inv["tif"]) as ds:
+            n_auto = 0
             if gt_p.exists():
-                for gx, gy in gt_points(gt_p, ds):
+                gpts = list(gt_points(gt_p, ds))
+                for gx, gy in gpts:
                     if not any(b[0] - 4 <= gx <= b[2] + 4 and b[1] - 4 <= gy <= b[3] + 4 for b in pos):
                         hb = site_val(a.site_box_m, site, a.box_m) / GSD / 2
                         pos.append((gx - hb, gy - hb, gx + hb, gy + hb))
+                if split == "train":                       # 검증 영상은 평가가 공정하도록 제외
+                    m = a.auto_neg_margin
+                    for b in auto.get(iid, []):
+                        if not any(b[0] - m <= gx <= b[2] + m and b[1] - m <= gy <= b[3] + m for gx, gy in gpts) \
+                                and not any(abs(b[0] - c[0]) < 2 and abs(b[1] - c[1]) < 2 for c in neg):
+                            neg.append(tuple(round(v) for v in b))
+                            n_auto += 1
             # 검증용 정답 점 (eval 에 사용)
             if split == "val":
                 cx = [(b[0] + b[2]) / 2 for b in pos]
@@ -210,7 +224,7 @@ def cmd_build(a):
                             (out / sub / split / f"{name}_r{rep}{ext}").symlink_to(out / sub / split / f"{name}{ext}")
             stats[split]["aircraft"] += len(pos)
             stats[split]["images"] += 1
-            used.append(f"{split:5} {date} {r_inv['site']} {iid}  항공기 {len(pos)} · 오탐 {len(neg)} · ? {len(unk)} → 타일 {n_t}")
+            used.append(f"{split:5} {date} {r_inv['site']} {iid}  항공기 {len(pos)} · 오탐 {len(neg)}(자동 {n_auto}) · ? {len(unk)} → 타일 {n_t}")
     if not stats["val"]["images"]:
         print("주의: 검증 날짜 영상 중 정답이 완전한 것이 없습니다 (--val-dates, _gt 확인)")
     if not stats["train"]["images"]:
@@ -305,6 +319,9 @@ def main():
     b.add_argument("--upscale", type=float, default=1, help="확대 입력 배수. 2 면 320화소 범위를 640으로 키워 학습 (탐지도 같은 값으로)")
     b.add_argument("--site-box-m", nargs="*", help="지역별 박스 크기, 예: taetan=19 (An-2 날개폭 18m)")
     b.add_argument("--site-weight", nargs="*", help="지역별 학습 타일 배수(항공기당 타일 수 × 배수), 예: taetan=3")
+    b.add_argument("--auto-neg", type=Path, nargs="*", help="탐지 결과 폴더: 정답이 완전한 학습 영상에서 정답 점 없는 탐지를 오답 예시로 추가")
+    b.add_argument("--auto-neg-thr", type=float, default=0.5, help="자동 오답으로 쓸 최소 점수")
+    b.add_argument("--auto-neg-margin", type=float, default=6, help="박스 바깥으로 이만큼(px) 안에 정답 점이 있으면 오답으로 보지 않음")
     b.add_argument("--min-vis", type=float, default=0.4)
     b.add_argument("--seed", type=int, default=0)
     b.add_argument("--overwrite", action="store_true")
