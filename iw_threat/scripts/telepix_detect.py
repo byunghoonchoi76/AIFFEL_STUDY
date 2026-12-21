@@ -289,7 +289,8 @@ def cmd_detect(a):
         w.writerows(rows)
     (out / "detections.geojson").write_text(json.dumps({"type": "FeatureCollection", "features": feats}), encoding="utf-8")
     (out / "run.json").write_text(json.dumps({k: str(v) for k, v in vars(a).items() if k != "func"} |
-                                             {"images": len(imgs), "seconds": round(time.time() - t0)},
+                                             {"images": len(imgs), "image_ids": [im["id"] for im in imgs],
+                                              "seconds": round(time.time() - t0)},
                                              ensure_ascii=False, indent=1), encoding="utf-8")
     print(f"\n저장: {out}/detections.csv, detections.geojson")
 
@@ -358,6 +359,13 @@ def cmd_eval(a):
         dets[r["image_id"]].append(r)
 
     files = sorted(p for p in gt_dir.glob("*.geojson") if not p.stem.endswith("_aoi"))
+    # 이 탐지에서 돌린 영상만 평가 (다른 지역 정답을 '놓침'으로 세지 않도록)
+    rj = run / "run.json"
+    ran = set(json.loads(rj.read_text(encoding="utf-8")).get("image_ids") or []) if rj.exists() else set()
+    if not ran:
+        ran = set(dets)
+        print("참고: run.json 에 영상 목록이 없어 탐지 결과가 있는 영상만 평가합니다")
+    files = [p for p in files if any(p.stem == i or p.stem.startswith(i) for i in ran)]
     if not files:
         raise SystemExit(f"정답 파일이 없습니다: {gt_dir}/<영상ID>.geojson")
     per_cls = defaultdict(lambda: {"st": [], "npos": 0})
