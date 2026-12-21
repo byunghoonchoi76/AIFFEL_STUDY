@@ -263,3 +263,39 @@ def test_noise_sd_ignores_steady_trend():
     from app.analysis.change import noise_sd
     assert noise_sd([12, 14, 16, 18, 20, 22, 24]) == 0.0          # 고른 증가 추세는 잡음 아님
     assert noise_sd([80, 95, 88, 97, 81, 92, 85]) > 5             # 들쭉날쭉한 판독 오차
+
+
+def _an2_rows(counts):
+    """태탄형 경수송기 기지: (며칠 전, 수량) 목록."""
+    return [TargetRow(i, "aircraft_an2", NOW - timedelta(days=d), n) for i, (d, n) in enumerate(counts)]
+
+
+def test_relative_delta_on_large_base():
+    """[임시 기준] 평시 45대 기지의 +6대(13%)는 자연 변동 → 미충족, +12대(26%)는 충족."""
+    base = [(400, 44), (300, 47), (200, 45), (100, 46)]
+    small = detect_changes(_an2_rows(base + [(1, 51)]), NOW, 30, 3650)
+    assert match_imagery(small, CAT, GR) == []
+    big = detect_changes(_an2_rows(base + [(1, 57)]), NOW, 30, 3650)
+    ev = match_imagery(big, CAT, GR)
+    assert ev and all(e.scale == 1.0 for e in ev) and "평시 45.5의 15%" in ev[0].quote
+
+
+def test_relative_delta_by_equipment_override():
+    """장비별 비율이 지정되면 기본 비율보다 우선 (예: An-2 전방 전개 기준)."""
+    from dataclasses import replace
+    cat = replace(CAT, relative_delta_by_equipment={"aircraft_an2": 0.30})
+    base = [(400, 44), (300, 47), (200, 45), (100, 46)]
+    ch = detect_changes(_an2_rows(base + [(1, 57)]), NOW, 30, 3650)    # +11.5 < 45.5×30%=14
+    assert match_imagery(ch, cat, GR) == []
+    ch = detect_changes(_an2_rows(base + [(1, 61)]), NOW, 30, 3650)
+    assert match_imagery(ch, cat, GR)
+
+
+def test_few_baseline_obs_downgrades_to_weak():
+    """평시 관측 2회뿐이면 강한 징후 대신 약한 신호. 부대 기준선(전투서열)은 제대 임계값 그대로."""
+    ch = detect_changes(_an2_rows([(300, 20), (200, 21), (1, 30)]), NOW, 30, 3650)
+    ev = match_imagery(ch, CAT, GR)
+    assert ev and all(e.scale < 1 for e in ev) and "평시 관측 2회" in ev[0].quote
+    unit = _unit_change("tank", 40, 60, "여단")
+    unit.baseline_obs = 2
+    assert [e.scale for e in match_imagery([unit], CAT, GR)] == [1.0]

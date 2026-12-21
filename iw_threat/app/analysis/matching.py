@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 
-from .catalog import Catalog, Grading
+from .catalog import Catalog, Grading, Threshold
 from .change import Change
 from ..taxonomy import match_keys
 from .scoring import Evidence
@@ -53,15 +53,28 @@ def match_imagery(changes: list[Change], catalog: Catalog, grading: Grading,
                         unit_key=ch.unit_key))
                 continue
             th = catalog.threshold(ind, ch.echelon if ch.unit_key else None)
+            # [임시 기준 — 전투서열 미적재 시] 지역 단위 변화는 평시 규모 대비 비율로 임계값 하한을 둔다.
+            # 부대 기준선(unit_key)이 있으면 제대별 임계값을 그대로 쓴다.
+            rel_frac = catalog.rel_delta_for(ch.equipment_type)
+            if rel_frac and not ch.unit_key and ch.baseline_level > 0:
+                rel_min = math.ceil(rel_frac * ch.baseline_level - 1e-9)
+                if rel_min > th.min_delta:
+                    th = Threshold(rel_min, th.min_ratio,
+                                   f"지역 +{rel_min}대(평시 {_fmt(ch.baseline_level)}의 {rel_frac:.0%})")
             by_delta = ch.delta >= th.min_delta
             by_ratio = (th.min_ratio is not None and ch.ratio is not None and ch.ratio >= th.min_ratio
                         and ch.delta >= max(1, math.ceil(th.min_delta / 2)))
             # 판독 오차·평시 변동을 넘는 증가인지 (대규모 부대에서 수량 오차가 임계값보다 커지는 오탐 방지)
             significant = catalog.min_zscore is None or ch.zscore is None or ch.zscore >= catalog.min_zscore
             strong = (by_delta or by_ratio) and significant
+            # [임시] 평시 관측이 1~2회뿐이면 평시 수준 자체가 불확실 → 강한 징후 대신 약한 신호
+            few_base = (strong and catalog.strong_min_baseline_obs and not ch.unit_key
+                        and 0 < ch.baseline_obs < catalog.strong_min_baseline_obs)
+            if few_base:
+                strong = False
             # 약한 신호: 임계값의 일정 비율 이상 + 평시 변동폭을 낮은 기준으로 넘는 증가 → 가중치를 낮춰 반영
             wk = catalog.weak
-            weak = (not strong and wk and ch.delta >= max(1, math.ceil(th.min_delta * wk.get("fraction", 0.5)))
+            weak = few_base or (not strong and wk and ch.delta >= max(1, math.ceil(th.min_delta * wk.get("fraction", 0.5)))
                     and (ch.zscore is None or ch.zscore >= wk.get("zscore", 2.0)
                          or (ch.persist_z or 0) >= wk.get("persist_zscore", 3.0))   # 반복 관측된 작은 증가
                     and len(ch.refs) >= wk.get("min_obs", 2))       # 약한 신호는 최근 2회 이상 관측돼야 (일회성 잡음 배제)
@@ -72,7 +85,7 @@ def match_imagery(changes: list[Change], catalog: Catalog, grading: Grading,
                     indicator_id=ind.id, source_type="IMINT", source_key=source_key,
                     reliability=rel, credibility=cred, observed_at=ch.latest_at,
                     ref=f"targets:{ch.equipment_type}:{','.join(map(str, ch.refs))}",
-                    quote=_imagery_quote(ch) + f" (기준 {th.basis}{', 약한 신호' if weak else (', 단일 관측 신규 출현 — 미확인' if single_new else '')})",
+                    quote=_imagery_quote(ch) + f" (기준 {th.basis}{f', 평시 관측 {ch.baseline_obs}회 — 약한 신호' if few_base else ', 약한 신호' if weak else (', 단일 관측 신규 출현 — 미확인' if single_new else '')})",
                     scale=1.0 if strong and not single_new else float(wk.get("scale", 0.5)), unit_key=ch.unit_key,
                 ))
     return out

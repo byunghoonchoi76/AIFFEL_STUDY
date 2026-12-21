@@ -59,6 +59,12 @@ class Catalog:
     unit_min_ratio: float | None = None                              # 부대 단위 평시 대비 배수 기준
     min_zscore: float | None = None                                  # 평시 변동폭(표준편차) 대비 최소 증가 배수
     weak: dict = field(default_factory=dict)                         # 약한 신호 기준 {fraction, zscore, scale}
+    relative_delta: float | None = None                              # [임시] 지역 단위 임계값 하한 = 평시 수준 × 비율
+    strong_min_baseline_obs: int | None = None                       # [임시] 강한 징후에 필요한 최소 평시 관측 수 (1회 이상일 때)
+    relative_delta_by_equipment: dict[str, float] = field(default_factory=dict)   # 장비별 비율 (relative_delta보다 우선)
+
+    def rel_delta_for(self, equipment_type: str) -> float | None:
+        return self.relative_delta_by_equipment.get(equipment_type, self.relative_delta)
 
     def counters(self) -> dict[str, Indicator]:
         return {k: v for k, v in self.indicator_defs().items() if v.counter}
@@ -135,7 +141,10 @@ def load_catalog(path: str | Path) -> Catalog:
     scale = {str(k): float(v) for k, v in (th.get("echelon_scale") or {}).items()}
     ratio = float(th["unit_min_ratio"]) if th.get("unit_min_ratio") else None
     z = float(th["min_zscore"]) if th.get("min_zscore") else None
-    return Catalog(hyps, grades, raw.get("meta", {}), scale, ratio, z, th.get("weak_signal") or {})
+    rel = float(th["relative_delta"]) if th.get("relative_delta") else None
+    mbo = int(th["strong_min_baseline_obs"]) if th.get("strong_min_baseline_obs") else None
+    rel_eq = {str(k): float(v) for k, v in (th.get("relative_delta_by_equipment") or {}).items()}
+    return Catalog(hyps, grades, raw.get("meta", {}), scale, ratio, z, th.get("weak_signal") or {}, rel, mbo, rel_eq)
 
 
 def load_grading(path: str | Path) -> Grading:
