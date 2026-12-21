@@ -21,17 +21,26 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import re
 import sys
 import urllib.error
 import urllib.request
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 DEFAULT_EQUIP = {"gwail": "fighter", "taetan": "aircraft_an2"}
+
+
+def parse_ts(v: str) -> datetime:
+    """'2023-04-08T05:55:48.4375Z' 같은 소수 초·Z 표기를 Python 3.10 에서도 읽도록 초 단위로 정리."""
+    v = v.strip().replace("Z", "+00:00")
+    v = re.sub(r"(\d{2}:\d{2}:\d{2})\.\d+", r"\1", v)
+    t = datetime.fromisoformat(v)
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
 
 
 def parse_kv(items, default):
@@ -86,7 +95,7 @@ def cmd_targets(a):
         r = inv[iid]
         lon = sum(p[0] for p in pts) / len(pts) if pts else float(r.get("center_lon") or 0) or None
         lat = sum(p[1] for p in pts) / len(pts) if pts else float(r.get("center_lat") or 0) or None
-        rows.append({"area_id": f"TPX-{site}", "observed_at": r["acquired"].replace("Z", "+00:00"),
+        rows.append({"area_id": f"TPX-{site}", "observed_at": parse_ts(r["acquired"]).isoformat(),
                      "equipment_type": equip.get(site, "fighter"), "count": len(pts),
                      "lon": round(lon, 6) if lon else None, "lat": round(lat, 6) if lat else None,
                      "image_ref": f"telepix:{iid}", "sar_verified": None})
@@ -133,7 +142,7 @@ def cmd_assess(a):
         lines.append("  촬영일       수량  평시  증가   z    발동 징후                      → 위협 등급(점수)  최상위 가설")
         seen = []
         for r in sorted(rs, key=lambda x: x["observed_at"]):
-            t = datetime.fromisoformat(r["observed_at"])
+            t = parse_ts(r["observed_at"])
             prior = [p for p in seen if t - timedelta(days=a.window_days + a.baseline_days) < p <= t - timedelta(days=a.window_days)]
             seen.append(t)
             if len(prior) < a.min_baseline:           # 평시 기준선이 없으면 '첫 관측 = 증가'로 오판하므로 평가 생략
@@ -143,7 +152,7 @@ def cmd_assess(a):
                             "grade": "기준선 수집", "threat_score": None, "top_hypothesis": None, "probability": None,
                             "image_ref": r["image_ref"]})
                 continue
-            as_of = (datetime.fromisoformat(r["observed_at"]) + timedelta(hours=1)).isoformat()
+            as_of = (parse_ts(r["observed_at"]) + timedelta(hours=1)).isoformat()
             res = http("POST", f"{api}/assess", {"area_id": area, "as_of": as_of, "explain": False,
                                                  "window_days": a.window_days, "baseline_days": a.baseline_days})
             ch = next((c for c in res.get("changes", []) if c["equipment_type"] == r["equipment_type"]), {})
