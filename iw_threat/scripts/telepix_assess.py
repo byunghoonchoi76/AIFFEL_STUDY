@@ -8,7 +8,7 @@
     → ~/imagery_telepix/_system/<이름>/targets.json, targets.csv
 
 2) 시스템에 넣고 날짜별 평가 (API 가 떠 있어야 함: docker compose up)
-  python telepix_assess.py assess ~/imagery_telepix/_system/confirmed --api http://localhost:8000
+  python telepix_assess.py assess ~/imagery_telepix/_system/confirmed --api http://localhost:8080
     → timeline.csv / timeline.txt : 촬영일별 수량, 평시 기준선, 증가량, 발동 징후, 위협 등급
 
 - 지역 = area_id TPX-<지역> (예: TPX-gwail). 같은 지역의 기존 표적은 넣기 전에 지운다.
@@ -186,7 +186,7 @@ def main():
     t.set_defaults(func=cmd_targets)
     s = sp.add_parser("assess", help="API 에 넣고 날짜별 평가")
     s.add_argument("dir", type=Path, help="targets.json 이 있는 폴더")
-    s.add_argument("--api", default="http://localhost:8000")
+    s.add_argument("--api", default="http://localhost:8080")
     s.add_argument("--window-days", type=int, default=30)
     s.add_argument("--baseline-days", type=int, default=3650)
     s.add_argument("--min-baseline", type=int, default=2, help="평가 전에 필요한 이전 관측 횟수 (그 전까지는 기준선 수집)")
