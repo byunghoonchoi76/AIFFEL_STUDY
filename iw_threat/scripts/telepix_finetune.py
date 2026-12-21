@@ -99,6 +99,9 @@ def cmd_build(a):
     from rasterio.windows import Window
     root, run, out = (p.expanduser().resolve() for p in (a.root, a.run_dir, a.out))
     gt_dir = (a.gt or root / "_gt").expanduser().resolve()
+    if out.exists() and not (out / "data.yaml").exists():   # 이전 build 가 중간에 멈춘 폴더
+        print(f"미완성 폴더를 지우고 다시 만듭니다: {out}")
+        shutil.rmtree(out)
     if out.exists():
         if not a.overwrite:
             raise SystemExit(f"이미 있습니다: {out}  (--overwrite 로 덮어쓰기)")
@@ -187,6 +190,7 @@ def cmd_build(a):
     if not stats["val"]["images"]:
         print("주의: 검증 날짜 영상 중 정답이 완전한 것이 없습니다 (--val-dates, _gt 확인)")
     if not stats["train"]["images"]:
+        shutil.rmtree(out, ignore_errors=True)
         raise SystemExit("학습에 쓸 영상이 없습니다. _gt/<영상ID>.geojson 을 만들거나 '누락' 시트에 0 을 적으세요.\n" + "\n".join(skipped))
     # RarePlanes 섞기
     n_rp = 0
@@ -229,6 +233,8 @@ def run_eval(root: Path, weights: Path, ids: list[str], gt: Path, name: str, til
 def cmd_train(a):
     from ultralytics import YOLO
     data = a.data.expanduser().resolve()
+    if not data.exists():
+        raise SystemExit(f"{data} 가 없습니다. build 가 끝까지 됐는지(마지막에 '저장: …/data.yaml') 먼저 확인하세요.")
     m = YOLO(str(a.weights.expanduser()))
     m.train(data=str(data), epochs=a.epochs, imgsz=a.imgsz, batch=a.batch, device=a.device, workers=a.workers,
             project=str(a.project.expanduser()), name=a.name, patience=a.patience, seed=0, exist_ok=True,
