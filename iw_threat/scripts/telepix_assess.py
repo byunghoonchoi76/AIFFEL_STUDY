@@ -97,10 +97,18 @@ def cmd_targets(a):
         r = inv[iid]
         lon = sum(p[0] for p in pts) / len(pts) if pts else float(r.get("center_lon") or 0) or None
         lat = sum(p[1] for p in pts) / len(pts) if pts else float(r.get("center_lat") or 0) or None
+        va = float(r.get("view_angle") or 0)
+        why = []
+        if a.source == "auto":                       # 자동 수량을 그대로 믿기 어려운 영상 표시
+            if va >= a.review_angle:
+                why.append(f"경사 {va:g}°")
+            if site in (a.review_sites or []):
+                why.append("밀집 주기")
         rows.append({"area_id": f"TPX-{site}", "observed_at": parse_ts(r["acquired"]).isoformat(),
                      "equipment_type": equip.get(site, "fighter"), "count": len(pts),
                      "lon": round(lon, 6) if lon else None, "lat": round(lat, 6) if lat else None,
-                     "image_ref": f"telepix:{iid}", "sar_verified": None})
+                     "image_ref": f"telepix:{iid}", "sar_verified": None,
+                     "view_angle": va, "review": " · ".join(why)})
     name = a.name or a.source
     out = root / "_system" / name
     out.mkdir(parents=True, exist_ok=True)
@@ -110,9 +118,14 @@ def cmd_targets(a):
         w.writeheader()
         w.writerows(rows)
     (out / "meta.json").write_text(json.dumps({"source": a.source, "run": str(a.run or ""), "thr": a.thr, "site_thr": parse_kv(a.site_thr, {}),
+                                               "review_angle": a.review_angle, "review_sites": a.review_sites or [],
                                                "site_equip": equip}, ensure_ascii=False, indent=1), encoding="utf-8")
     for r in rows:
-        print(f"  {r['area_id']:11} {r['observed_at'][:10]}  {r['equipment_type']:13} {r['count']:>3}대  ({r['image_ref']})")
+        print(f"  {r['area_id']:11} {r['observed_at'][:10]}  {r['equipment_type']:13} {r['count']:>3}대  경사 {r['view_angle']:>4g}°  "
+              f"({r['image_ref']})" + (f"  ⚠ 분석관 확인 필요: {r['review']}" if r["review"] else ""))
+    nrev = sum(1 for r in rows if r["review"])
+    if nrev:
+        print(f"\n분석관 확인 필요 {nrev}/{len(rows)}건 — 이 시점의 자동 수량은 확인 후 입력하세요")
     print(f"\n표적 기록 {len(rows)}건 → {out}/targets.json, targets.csv")
 
 
@@ -126,6 +139,9 @@ def http(method, url, body=None):
         raise SystemExit(f"{method} {url} 실패: {e.code} {e.read()[:300]!r}")
     except urllib.error.URLError as e:
         raise SystemExit(f"API 에 연결할 수 없습니다 ({url}): {e.reason}  — docker compose up 으로 API 를 먼저 띄우세요")
+
+
+LOCAL_KEYS = {"view_angle", "review"}   # API 로 보내지 않는 로컬 표시 필드
 
 
 def wait_api(api, tries=24, delay=5):
@@ -155,7 +171,7 @@ def cmd_assess(a):
     lines, out = [], []
     for area, rs in sorted(by_area.items()):
         http("DELETE", f"{api}/targets?area_id={area}")
-        http("POST", f"{api}/targets", rs)
+        http("POST", f"{api}/targets", [{k: v for k, v in r.items() if k not in LOCAL_KEYS} for r in rs])
         lines.append(f"\n[{area}] 표적 {len(rs)}건 입력 · 변화 창 최근 {a.window_days}일 / 평시 {a.baseline_days}일")
         lines.append("  촬영일       수량  평시  증가   z    발동 징후                      → 위협 등급(점수)  최상위 가설")
         seen = []
@@ -164,11 +180,11 @@ def cmd_assess(a):
             prior = [p for p in seen if t - timedelta(days=a.window_days + a.baseline_days) < p <= t - timedelta(days=a.window_days)]
             seen.append(t)
             if len(prior) < a.min_baseline:           # 평시 기준선이 없으면 '첫 관측 = 증가'로 오판하므로 평가 생략
-                lines.append(f"  {r['observed_at'][:10]}  {r['count']:>4}   기준선 수집 (이전 관측 {len(prior)}회 < {a.min_baseline}) — 평가 생략")
+                lines.append(f"  {r['observed_at'][:10]}  {r['count']:>4}   기준선 수집 (이전 관측 {len(prior)}회 < {a.min_baseline}) — 평가 생략" + (f"  ⚠ 확인 필요({r['review']})" if r.get("review") else ""))
                 out.append({"area_id": area, "date": r["observed_at"][:10], "equipment": r["equipment_type"], "count": r["count"],
                             "baseline": None, "baseline_obs": len(prior), "delta": None, "zscore": None, "imint_indicators": "",
                             "grade": "기준선 수집", "threat_score": None, "top_hypothesis": None, "probability": None,
-                            "image_ref": r["image_ref"]})
+                            "image_ref": r["image_ref"], "review": r.get("review", "")})
                 continue
             as_of = (parse_ts(r["observed_at"]) + timedelta(hours=1)).isoformat()
             res = http("POST", f"{api}/assess", {"area_id": area, "as_of": as_of, "explain": False,
@@ -179,14 +195,15 @@ def cmd_assess(a):
                    "baseline": ch.get("baseline_level"), "baseline_obs": ch.get("baseline_obs"), "delta": ch.get("delta"),
                    "zscore": ch.get("zscore"), "imint_indicators": " ".join(fired), "grade": res.get("grade"),
                    "threat_score": res.get("threat_score"), "top_hypothesis": res.get("top_hypothesis"),
-                   "probability": res.get("probability"), "image_ref": r["image_ref"]}
+                   "probability": res.get("probability"), "image_ref": r["image_ref"], "review": r.get("review", "")}
             out.append(row)
             z = "-" if row["zscore"] is None else f"{row['zscore']:.1f}"
             b = "-" if row["baseline"] is None or not row["baseline_obs"] else f"{row['baseline']:g}"
             dl = "-" if row["delta"] is None or not row["baseline_obs"] else f"{row['delta']:+g}"
             ts = row["threat_score"]
             lines.append(f"  {row['date']}  {row['count']:>4}  {b:>4}  {dl:>4}  {z:>4}   {(row['imint_indicators'] or '-'):<30} "
-                         f"→ {row['grade']} ({ts if ts is None else round(ts, 2)})  {row['top_hypothesis']} {row['probability'] and round(row['probability'], 2)}")
+                         f"→ {row['grade']} ({ts if ts is None else round(ts, 2)})  {row['top_hypothesis']} {row['probability'] and round(row['probability'], 2)}"
+                         + (f"  ⚠ 확인 필요({row['review']})" if row["review"] else ""))
     txt = "\n".join(lines)
     print(txt)
     (d / "timeline.txt").write_text(txt, encoding="utf-8")
@@ -211,6 +228,9 @@ def main():
     t.add_argument("--sites", nargs="*")
     t.add_argument("--site-equip", nargs="*", help="지역별 장비 코드, 예: gwail=fighter taetan=aircraft_an2")
     t.add_argument("--name", help="출력 폴더 이름 (기본: confirmed / auto)")
+    t.add_argument("--review-angle", type=float, default=25,
+                   help="자동 탐지일 때 이 경사각(°) 이상 영상은 '분석관 확인 필요' 표시 (경사가 크면 소형기 과소 계수)")
+    t.add_argument("--review-sites", nargs="*", help="자동 수량을 항상 확인할 지역, 예: taetan (밀집 주기 기지)")
     t.set_defaults(func=cmd_targets)
     s = sp.add_parser("assess", help="API 에 넣고 날짜별 평가")
     s.add_argument("dir", type=Path, help="targets.json 이 있는 폴더")
