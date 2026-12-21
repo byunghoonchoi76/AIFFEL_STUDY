@@ -134,7 +134,12 @@ def cmd_build(a):
                 miss[iid] = v
     ids = sorted(set(boxes) | {p.stem for p in gt_dir.glob("*.geojson") if p.stem in inv},
                  key=lambda i: inv[i]["acquired"])
-    half_box = a.box_m / GSD / 2
+    def site_val(spec, site, default):
+        for kv in spec or []:
+            k, _, v = kv.partition("=")
+            if k == site:
+                return float(v)
+        return default
     T = a.tile
     stats, used, skipped = defaultdict(lambda: defaultdict(int)), [], []
     for iid in ids:
@@ -152,7 +157,8 @@ def cmd_build(a):
             if gt_p.exists():
                 for gx, gy in gt_points(gt_p, ds):
                     if not any(b[0] - 4 <= gx <= b[2] + 4 and b[1] - 4 <= gy <= b[3] + 4 for b in pos):
-                        pos.append((gx - half_box, gy - half_box, gx + half_box, gy + half_box))
+                        hb = site_val(a.site_box_m, site, a.box_m) / GSD / 2
+                        pos.append((gx - hb, gy - hb, gx + hb, gy + hb))
             # 검증용 정답 점 (eval 에 사용)
             if split == "val":
                 cx = [(b[0] + b[2]) / 2 for b in pos]
@@ -167,7 +173,7 @@ def cmd_build(a):
             W, H = ds.width, ds.height
             centers = []
             for b in pos:
-                for _ in range(a.pos_tiles):
+                for _ in range(int(round(a.pos_tiles * (site_val(a.site_weight, site, 1) if split == "train" else 1)))):
                     centers.append(((b[0] + b[2]) / 2 + rng.uniform(-0.3, 0.3) * T, (b[1] + b[3]) / 2 + rng.uniform(-0.3, 0.3) * T))
             for b in neg:
                 centers.append(((b[0] + b[2]) / 2 + rng.uniform(-0.15, 0.15) * T, (b[1] + b[3]) / 2 + rng.uniform(-0.15, 0.15) * T))
@@ -291,6 +297,8 @@ def main():
     b.add_argument("--pos-tiles", type=int, default=2, help="항공기 하나당 만드는 타일 수(위치를 흔들어서)")
     b.add_argument("--bg-per-image", type=int, default=10, help="영상당 무작위 배경 타일 수")
     b.add_argument("--box-m", type=float, default=15, help="정답 점을 박스로 바꿀 때 한 변(m). MiG-19 길이 12.5m")
+    b.add_argument("--site-box-m", nargs="*", help="지역별 박스 크기, 예: taetan=19 (An-2 날개폭 18m)")
+    b.add_argument("--site-weight", nargs="*", help="지역별 학습 타일 배수(항공기당 타일 수 × 배수), 예: taetan=3")
     b.add_argument("--min-vis", type=float, default=0.4)
     b.add_argument("--seed", type=int, default=0)
     b.add_argument("--overwrite", action="store_true")
