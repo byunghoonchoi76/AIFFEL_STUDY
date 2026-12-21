@@ -75,8 +75,10 @@ def cmd_targets(a):
         ran = json.loads(rj.read_text(encoding="utf-8")).get("image_ids") if rj.exists() else None
         for i in ran or []:
             obs[i] = []
+        site_thr = {k: float(v) for k, v in parse_kv(a.site_thr, {}).items()}
         for r in csv.DictReader((run / "detections.csv").open(encoding="utf-8-sig")):
-            if r["cls"] == "aircraft" and float(r["score"]) >= a.thr:
+            thr = site_thr.get(inv.get(r["image_id"], {}).get("site"), a.thr)
+            if r["cls"] == "aircraft" and float(r["score"]) >= thr:
                 obs[r["image_id"]].append((float(r["lon"]), float(r["lat"])))
             else:
                 obs.setdefault(r["image_id"], [])
@@ -107,7 +109,7 @@ def cmd_targets(a):
         w = csv.DictWriter(f, fieldnames=list(rows[0]) if rows else ["area_id"])
         w.writeheader()
         w.writerows(rows)
-    (out / "meta.json").write_text(json.dumps({"source": a.source, "run": str(a.run or ""), "thr": a.thr,
+    (out / "meta.json").write_text(json.dumps({"source": a.source, "run": str(a.run or ""), "thr": a.thr, "site_thr": parse_kv(a.site_thr, {}),
                                                "site_equip": equip}, ensure_ascii=False, indent=1), encoding="utf-8")
     for r in rows:
         print(f"  {r['area_id']:11} {r['observed_at'][:10]}  {r['equipment_type']:13} {r['count']:>3}대  ({r['image_ref']})")
@@ -204,6 +206,7 @@ def main():
                    help="confirmed: 분석관 확인 정답(_gt) / auto: 모델 탐지(점수 기준)")
     t.add_argument("--run", type=Path, help="--source auto 일 때 탐지 결과 폴더")
     t.add_argument("--thr", type=float, default=0.6)
+    t.add_argument("--site-thr", nargs="*", help="지역별 점수 기준, 예: gwail=0.45 taetan=0.3 (없으면 --thr)")
     t.add_argument("--gt", type=Path)
     t.add_argument("--sites", nargs="*")
     t.add_argument("--site-equip", nargs="*", help="지역별 장비 코드, 예: gwail=fighter taetan=aircraft_an2")
