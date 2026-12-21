@@ -248,6 +248,10 @@ def cmd_detect(a):
         det = OWLv2(device=a.device) if a.model == "owlv2" else SAM3(device=a.device)
     min_px, max_px = a.min_m / 0.5, a.max_m / 0.5            # 0.5m 화소 기준
     aoi_polys = polys_of(read_geojson(a.aoi.expanduser())) if a.aoi else []
+    site_iou = {}
+    for kv in a.site_iou or []:
+        k_, v_ = kv.split("=")
+        site_iou[k_] = float(v_)
     rows, feats = [], []
     t0 = time.time()
     for k, im in enumerate(imgs, 1):
@@ -272,7 +276,8 @@ def cmd_detect(a):
                     batch, pos = [], []
             if batch:
                 flush()
-            kept = merge(raw, a.iou, min_px, max_px)
+            iou = site_iou.get(im["site"], a.iou)
+            kept = merge(raw, iou, min_px, max_px)
             if aoi_polys:                                   # 관심 시설 범위(비행장·항만) 안만 남김
                 px = [lonlat_to_px(ds, [q[0] for q in poly], [q[1] for q in poly]) for poly in aoi_polys]
                 kept = [k_ for k_ in kept if any(in_poly((k_[2][0] + k_[2][2]) / 2, (k_[2][1] + k_[2][3]) / 2, pp) for pp in px)]
@@ -289,7 +294,7 @@ def cmd_detect(a):
             if s >= a.report_thr:
                 n[cl] += 1
         print(f"[{k}/{len(imgs)}] {im['site']} {im['acquired'][:10]}  타일 {n_tile}  후보 {len(raw)} → {len(kept)}  "
-              f"(점수≥{a.report_thr}: " + ", ".join(f"{c} {v}" for c, v in sorted(n.items())) + f")  {time.time()-t0:.0f}s")
+              f"(점수≥{a.report_thr}: " + ", ".join(f"{c} {v}" for c, v in sorted(n.items())) + f")  NMS {iou}  {time.time()-t0:.0f}s")
     keys = ["image_id", "site", "acquired", "cls", "score", "x0", "y0", "x1", "y1", "lon", "lat"]
     with (out / "detections.csv").open("w", encoding="utf-8-sig", newline="") as f:
         w = csv.DictWriter(f, fieldnames=keys)
@@ -675,7 +680,8 @@ def main():
     d.add_argument("--batch", type=int, default=8)
     d.add_argument("--thr", type=float, default=0.05, help="저장할 최소 점수 (평가에서 구간별로 다시 자름)")
     d.add_argument("--report-thr", type=float, default=0.3, help="화면 요약에 쓸 점수")
-    d.add_argument("--iou", type=float, default=0.4)
+    d.add_argument("--iou", type=float, default=0.4, help="겹친 박스 합치는 기준(IoU). 높을수록 붙은 표적을 따로 남김")
+    d.add_argument("--site-iou", nargs="*", help="지역별 NMS 기준, 예: taetan=0.6 (밀집 주기 An-2)")
     d.add_argument("--min-m", type=float, default=4, help="최소 크기(m)")
     d.add_argument("--max-m", type=float, default=150, help="최대 크기(m)")
     d.add_argument("--aoi", type=Path, help="관심 시설 범위 폴리곤 GeoJSON(EPSG:4326). 안쪽 탐지만 남김")
