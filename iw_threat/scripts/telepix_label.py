@@ -54,12 +54,14 @@ canvas{background:#000;cursor:crosshair}
  <span>배율 <select id="zoom"><option value="1">1x</option><option value="1.5" selected>1.5x</option><option value="2">2x</option><option value="3">3x</option></select></span>
  <button class="save" id="save">저장</button>
  <button class="none" id="none">항공기 없음 저장</button>
+ <button class="none" id="cmode" title="B 키">후보: 박스</button>
  <span id="info"></span><span id="dirty"></span>
 </div>
-<div class="help">왼쪽 클릭: 볼 곳 선택 · 오른쪽: 노란 후보 박스 클릭 = 채택, 빈 곳 클릭 = 새 점, 빨간 점 클릭 = 삭제 · 방향키/WASD 이동 · N 다음 후보 · 1/2/3 배율</div>
+<div class="help">왼쪽 클릭: 볼 곳 선택 · 오른쪽: 노란 후보 박스 클릭 = 채택, 빈 곳 클릭 = 새 점, 빨간 점 클릭 = 삭제 · 방향키/WASD 이동 · N 다음 후보 · 1/2/3 배율 · B 후보 표시 바꾸기(박스 → 중심점 → 숨김: 겹친 박스 때문에 점 찍기 어려울 때)</div>
 <div id="main"><canvas id="ov"></canvas><canvas id="cr" width="768" height="768"></canvas></div>
 <script>
 const $=s=>document.querySelector(s);
+let candMode=0; const CMODE=['후보: 박스','후보: 중심점','후보: 숨김'];
 let meta=null, pts=[], cands=[], cx=0, cy=0, ovImg=new Image(), crImg=new Image(), dirty=false, crKey='';
 const ov=$('#ov'), cr=$('#cr'), oc=ov.getContext('2d'), cc=cr.getContext('2d');
 const VIEW=768;
@@ -94,8 +96,9 @@ function drawOv(){
 }
 function drawCr(){
   if(!crImg.complete) return; cc.drawImage(crImg,0,0,VIEW,VIEW); const k=VIEW/crImg.S, x0=crImg.x0, y0=crImg.y0;
-  cc.setLineDash([5,4]); cc.strokeStyle='#ffd54f'; cc.lineWidth=1.5;
-  for(const b of cands){cc.strokeRect((b[0]-x0)*k,(b[1]-y0)*k,(b[2]-b[0])*k,(b[3]-b[1])*k)}
+  cc.setLineDash([5,4]); cc.strokeStyle='#ffd54f'; cc.fillStyle='#ffd54f'; cc.lineWidth=1.5;
+  if(candMode===0) for(const b of cands){cc.strokeRect((b[0]-x0)*k,(b[1]-y0)*k,(b[2]-b[0])*k,(b[3]-b[1])*k)}
+  if(candMode===1) for(const b of cands){cc.beginPath();cc.arc(((b[0]+b[2])/2-x0)*k,((b[1]+b[3])/2-y0)*k,3,0,7);cc.fill()}
   cc.setLineDash([]); cc.strokeStyle='#ff3b3b'; cc.lineWidth=2;
   for(const p of pts){const X=(p[0]-x0)*k,Y=(p[1]-y0)*k; cc.beginPath();cc.arc(X,Y,7,0,7);cc.stroke();
     cc.beginPath();cc.moveTo(X-3,Y);cc.lineTo(X+3,Y);cc.moveTo(X,Y-3);cc.lineTo(X,Y+3);cc.stroke()}
@@ -105,7 +108,9 @@ cr.onclick=e=>{
   const r=cr.getBoundingClientRect(), k=crImg.S/VIEW, x=crImg.x0+(e.clientX-r.left)*k, y=crImg.y0+(e.clientY-r.top)*k;
   const tol=9*k; const i=pts.findIndex(p=>Math.hypot(p[0]-x,p[1]-y)<tol);
   if(i>=0){pts.splice(i,1)} else {
-    const b=cands.find(b=>x>=b[0]-2&&x<=b[2]+2&&y>=b[1]-2&&y<=b[3]+2);
+    // 박스 모드: 박스 안 클릭 = 박스 중심 채택 / 중심점 모드: 중심점 가까이 클릭할 때만 / 숨김: 누른 자리에 그대로
+    const b=candMode===0?cands.find(b=>x>=b[0]-2&&x<=b[2]+2&&y>=b[1]-2&&y<=b[3]+2)
+           :candMode===1?cands.find(b=>Math.hypot((b[0]+b[2])/2-x,(b[1]+b[3])/2-y)<6*k):null;
     const q=b?[(b[0]+b[2])/2,(b[1]+b[3])/2]:[x,y];
     if(!pts.some(p=>Math.hypot(p[0]-q[0],p[1]-q[1])<4)) pts.push(q);
   }
@@ -121,9 +126,12 @@ document.onkeydown=e=>{
     rest.sort((a,b)=>Math.hypot((a[0]+a[2])/2-cx,(a[1]+a[3])/2-cy)-Math.hypot((b[0]+b[2])/2-cx,(b[1]+b[3])/2-cy));
     const b=rest.find(b=>Math.abs((b[0]+b[2])/2-cx)>span()/2||Math.abs((b[1]+b[3])/2-cy)>span()/2)||rest[0];
     cx=(b[0]+b[2])/2; cy=(b[1]+b[3])/2; loadCrop(); return}
+  if(e.key==='b'||e.key==='B'){toggleCand();return}
   if('123'.includes(e.key)){$('#zoom').value={1:'1',2:'2',3:'3'}[e.key];crKey='';loadCrop()}
 };
 $('#zoom').onchange=()=>{crKey='';loadCrop()};
+function toggleCand(){candMode=(candMode+1)%3; $('#cmode').textContent=CMODE[candMode]; drawCr()}
+$('#cmode').onclick=toggleCand;
 $('#img').onchange=e=>loadImage(e.target.value);
 async function save(list){
   const r=await fetch('api/save?id='+meta.id,{method:'POST',body:JSON.stringify({points:list})});
