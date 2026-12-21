@@ -3,6 +3,9 @@
 1) 학습 데이터 만들기
   python telepix_finetune.py build ~/imagery_telepix ~/imagery_telepix/_detect/yolo_v1_gwail ~/datasets/tpx_ft_v1 \
       --val-dates 2026-10-11 2023-04-08
+  여러 지역 판정 합치기 + 지역 단위 검증 예:
+  python telepix_finetune.py build ~/imagery_telepix _detect/yolo_v1_gwail _detect/ft_v2_taetan ~/datasets/tpx_ft_v3 \
+      --val-dates gwail:2026-10-11 taetan:2023-09-07
     - 정답(양성): review.xlsx 의 O 박스 + _gt/<영상ID>.geojson 의 점(놓친 항공기, 고정 크기 박스로 변환)
     - 배경(음성): X 박스 주변 타일 + 영상별 무작위 배경 타일   ('?' 가 들어간 타일은 버림)
     - 학습/검증은 촬영일 단위로 나눔. 검증 날짜 영상은 학습에 전혀 쓰지 않음
@@ -97,7 +100,8 @@ def cmd_build(a):
     import rasterio
     from PIL import Image
     from rasterio.windows import Window
-    root, run, out = (p.expanduser().resolve() for p in (a.root, a.run_dir, a.out))
+    root, out = a.root.expanduser().resolve(), a.out.expanduser().resolve()
+    runs = [r.expanduser().resolve() for r in a.run_dir]
     gt_dir = (a.gt or root / "_gt").expanduser().resolve()
     if out.exists() and not (out / "data.yaml").exists():   # 이전 build 가 중간에 멈춘 폴더
         print(f"미완성 폴더를 지우고 다시 만듭니다: {out}")
@@ -112,11 +116,23 @@ def cmd_build(a):
     (out / "gt").mkdir()
     rng = random.Random(a.seed)
     inv = {r["id"]: r for r in csv.DictReader((root / "_inventory" / "inventory.csv").open(encoding="utf-8-sig"))}
-    dets = defaultdict(list)
-    for r in csv.DictReader((run / "detections.csv").open(encoding="utf-8-sig")):
-        dets[r["image_id"]].append(r)
-    judged, miss = read_review(run)
-    ids = sorted(set(judged) | {p.stem for p in gt_dir.glob("*.geojson") if p.stem in inv},
+    boxes = defaultdict(lambda: {"O": [], "X": [], "?": []})   # 영상ID → 판정별 박스(px), 여러 탐지 결과를 합침
+    miss = {}
+    for run in runs:
+        dets = defaultdict(list)
+        for r in csv.DictReader((run / "detections.csv").open(encoding="utf-8-sig")):
+            dets[r["image_id"]].append(r)
+        if not (run / "review" / "review.xlsx").exists():
+            print(f"주의: 판정표 없음, 건너뜀: {run}")
+            continue
+        judged, m = read_review(run)
+        for iid, j in judged.items():
+            for k in ("O", "X", "?"):
+                boxes[iid][k] += match_boxes(dets[iid], j[k])
+        for iid, v in m.items():
+            if v is not None or iid not in miss:
+                miss[iid] = v
+    ids = sorted(set(boxes) | {p.stem for p in gt_dir.glob("*.geojson") if p.stem in inv},
                  key=lambda i: inv[i]["acquired"])
     half_box = a.box_m / GSD / 2
     T = a.tile
@@ -128,11 +144,10 @@ def cmd_build(a):
         if not gt_p.exists() and miss.get(iid) != 0:
             skipped.append(f"{date} {iid}  (정답 불완전: _gt 파일 없음, 누락 시트 {miss.get(iid)})")
             continue
-        split = "val" if date in a.val_dates else "train"
-        j = judged.get(iid, {"O": [], "X": [], "?": []})
-        pos = match_boxes(dets[iid], j["O"])
-        neg = match_boxes(dets[iid], j["X"])
-        unk = match_boxes(dets[iid], j["?"])
+        site = r_inv["site"]
+        split = "val" if any(v in (date, site, f"{site}:{date}") for v in a.val_dates) else "train"
+        j = boxes.get(iid, {"O": [], "X": [], "?": []})
+        pos, neg, unk = (list(dict.fromkeys(tuple(round(v) for v in b) for b in j[k])) for k in ("O", "X", "?"))
         with rasterio.open(root / r_inv["tif"]) as ds:
             if gt_p.exists():
                 for gx, gy in gt_points(gt_p, ds):
@@ -208,7 +223,7 @@ def cmd_build(a):
     val_ids = [u.split()[3] for u in used if u.startswith("val")]
     (out / "val_ids.txt").write_text("\n".join(val_ids), encoding="utf-8")
     info = {"train": dict(stats["train"]), "val": dict(stats["val"]), "rareplanes_tiles": n_rp,
-            "repeat": a.repeat, "val_dates": a.val_dates, "box_m": a.box_m, "run": str(run)}
+            "repeat": a.repeat, "val_dates": a.val_dates, "box_m": a.box_m, "runs": [str(r) for r in runs]}
     (out / "build.json").write_text(json.dumps(info, ensure_ascii=False, indent=1), encoding="utf-8")
     print("\n".join(used))
     if skipped:
@@ -264,9 +279,10 @@ def main():
     sp = ap.add_subparsers(required=True)
     b = sp.add_parser("build", help="판정·정답 → YOLO 학습 데이터")
     b.add_argument("root", type=Path)
-    b.add_argument("run_dir", type=Path, help="review/review.xlsx 가 있는 탐지 결과 폴더")
+    b.add_argument("run_dir", type=Path, nargs="+", help="review/review.xlsx 가 있는 탐지 결과 폴더 (여러 개 가능)")
     b.add_argument("out", type=Path)
-    b.add_argument("--val-dates", nargs="+", required=True, help="검증용 촬영일 (YYYY-MM-DD)")
+    b.add_argument("--val-dates", nargs="+", required=True,
+                   help="검증용: 촬영일(YYYY-MM-DD), 지역(taetan = 그 지역 전체), 지역:촬영일(taetan:2023-09-07)")
     b.add_argument("--gt", type=Path, help="정답 점 폴더 (기본 <root>/_gt)")
     b.add_argument("--rp", type=Path, default=Path("~/datasets/rp_yolo_05m"), help="RarePlanes 0.5m 데이터 (rareplanes_prep.py build 결과)")
     b.add_argument("--rp-n", type=int, default=1500, help="섞을 RarePlanes 타일 수 (0 이면 안 섞음)")
