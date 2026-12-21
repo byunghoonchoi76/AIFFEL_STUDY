@@ -163,6 +163,8 @@ def wait_api(api, tries=24, delay=5):
 def cmd_assess(a):
     d = a.dir.expanduser().resolve()
     rows = json.loads((d / "targets.json").read_text(encoding="utf-8"))
+    mp = d / "meta.json"
+    is_auto = (json.loads(mp.read_text(encoding="utf-8")).get("source") == "auto") if mp.exists() else False
     api = a.api.rstrip("/")
     wait_api(api)
     by_area = defaultdict(list)
@@ -196,6 +198,14 @@ def cmd_assess(a):
                    "zscore": ch.get("zscore"), "imint_indicators": " ".join(fired), "grade": res.get("grade"),
                    "threat_score": res.get("threat_score"), "top_hypothesis": res.get("top_hypothesis"),
                    "probability": res.get("probability"), "image_ref": r["image_ref"], "review": r.get("review", "")}
+            if is_auto:                               # 증감이 큰 시점: 징후 판단에 직접 쓰이므로 확인 우선
+                why = [row["review"]] if row["review"] else []
+                zz, bb, dd = row["zscore"], row["baseline"], row["delta"]
+                if zz is not None and abs(zz) >= a.review_z:
+                    why.append(f"증감 z {zz:+.1f}")
+                elif zz is None and bb and dd is not None and row["baseline_obs"] and abs(dd) / bb >= a.review_rel:
+                    why.append(f"증감 {dd / bb:+.0%}")
+                row["review"] = " · ".join(why)
             out.append(row)
             z = "-" if row["zscore"] is None else f"{row['zscore']:.1f}"
             b = "-" if row["baseline"] is None or not row["baseline_obs"] else f"{row['baseline']:g}"
@@ -211,6 +221,9 @@ def cmd_assess(a):
         w = csv.DictWriter(f, fieldnames=list(out[0]) if out else ["area_id"])
         w.writeheader()
         w.writerows(out)
+    nrev = [r for r in out if r.get("review")]
+    if nrev:
+        print(f"\n분석관 확인 필요 {len(nrev)}/{len(out)}건: " + ", ".join(f"{r['area_id']} {r['date']}" for r in nrev))
     print(f"\n저장: {d}/timeline.txt, timeline.csv")
 
 
@@ -237,6 +250,9 @@ def main():
     s.add_argument("--api", default="http://localhost:8080")
     s.add_argument("--window-days", type=int, default=30)
     s.add_argument("--baseline-days", type=int, default=3650)
+    s.add_argument("--review-z", type=float, default=1.0, help="자동 탐지 결과에서 |z| 가 이 이상이면 '확인 필요' 표시")
+    s.add_argument("--review-rel", type=float, default=0.15,
+                   help="z 를 못 구할 때(평시 관측 2회 이하) 평시 대비 증감 비율이 이 이상이면 '확인 필요' 표시")
     s.add_argument("--min-baseline", type=int, default=2, help="평가 전에 필요한 이전 관측 횟수 (그 전까지는 기준선 수집)")
     s.set_defaults(func=cmd_assess)
     a = ap.parse_args()
