@@ -6,6 +6,10 @@
   python telepix_detect.py detect ~/imagery_telepix --model yolo --weights ~/models/rareplanes/rp_y11s/weights/best.pt --tile 640
     → ~/imagery_telepix/_detect/<run>/detections.csv, detections.geojson(QGIS로 열어 확인), run.json
 
+확인 (탐지 결과를 칩으로 모아 O/X 판정)
+  python telepix_detect.py review ~/imagery_telepix ~/imagery_telepix/_detect/<run> --thr 0.2
+  python telepix_detect.py tally  ~/imagery_telepix ~/imagery_telepix/_detect/<run>    # 판정 후 집계
+
 평가 (분석관 정답 필요)
   python telepix_detect.py eval ~/imagery_telepix ~/imagery_telepix/_detect/<run>
     → 클래스별 AP50 · 정밀도·재현율 · 영상별 수량 오차(MAE), eval.txt / eval_images.csv
@@ -432,6 +436,184 @@ def cmd_eval(a):
     print(f"\n저장: {run}/eval.txt, eval_images.csv")
 
 
+# ----------------------------------------------------------------- review (확인용 이미지 + 판정표)
+def _font(size):
+    from PIL import ImageFont
+    for p in ("/usr/share/fonts/truetype/nanum/NanumGothic.ttf", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+              "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"):
+        if Path(p).exists():
+            return ImageFont.truetype(p, size)
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _rgb(ds, window, bands, lo, hi, out_shape=None):
+    a = ds.read(bands, window=window, out_shape=out_shape, boundless=True, fill_value=0).astype("float32")
+    rgb = ((a - lo[:, None, None]) / (hi - lo)[:, None, None]).clip(0, 1)
+    return (rgb * 255).astype("uint8").transpose(1, 2, 0)
+
+
+def cmd_review(a):
+    import rasterio
+    from PIL import Image, ImageDraw
+    from rasterio.windows import Window
+    root = a.root.expanduser().resolve()
+    run = a.run_dir.expanduser().resolve()
+    out = run / "review"
+    (out / "gt_draft").mkdir(parents=True, exist_ok=True)
+    inv = {r["id"]: r for r in csv.DictReader((root / "_inventory" / "inventory.csv").open(encoding="utf-8-sig"))}
+    dets = defaultdict(list)
+    for r in csv.DictReader((run / "detections.csv").open(encoding="utf-8-sig")):
+        if float(r["score"]) >= a.thr and (not a.cls or r["cls"] == a.cls):
+            dets[r["image_id"]].append(r)
+    imgs = sorted({r["image_id"] for r in csv.DictReader((run / "detections.csv").open(encoding="utf-8-sig"))} |
+                  set(dets), key=lambda i: inv.get(i, {}).get("acquired", i))
+    if a.ids:
+        imgs = [i for i in imgs if i in a.ids]
+    f_s, f_m = _font(16), _font(28)
+    judge_rows, miss_rows = [], []
+    for iid in imgs:
+        r_inv = inv[iid]
+        date = r_inv["acquired"][:10]
+        tag = f"{r_inv['site']}_{date}_{iid}"
+        ds_ = sorted(dets.get(iid, []), key=lambda r: -float(r["score"]))
+        with rasterio.open(root / r_inv["tif"]) as ds:
+            bands, lo, hi = stretch_params(ds)
+            # 개관도: 영상 전체 축소 + 번호
+            s = max(ds.width, ds.height) / a.overview_px
+            ow, oh = int(ds.width / s), int(ds.height / s)
+            ov = Image.fromarray(_rgb(ds, Window(0, 0, ds.width, ds.height), bands, lo, hi, (3, oh, ow)))
+            d = ImageDraw.Draw(ov)
+            chips = []
+            for n, r in enumerate(ds_, 1):
+                x0, y0, x1, y1 = (float(r[k]) for k in ("x0", "y0", "x1", "y1"))
+                cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+                d.ellipse([cx / s - 6, cy / s - 6, cx / s + 6, cy / s + 6], outline=(255, 40, 40), width=2)
+                d.text((cx / s + 7, cy / s - 9), str(n), fill=(255, 255, 0), font=f_s)
+                side = max(x1 - x0, y1 - y0, 1)
+                half = max(side * a.context, a.min_chip / 2)
+                win = Window(cx - half, cy - half, 2 * half, 2 * half)
+                c = Image.fromarray(_rgb(ds, win, bands, lo, hi)).resize((a.chip, a.chip), Image.BILINEAR)
+                k = a.chip / (2 * half)
+                dc = ImageDraw.Draw(c)
+                dc.rectangle([(x0 - cx + half) * k, (y0 - cy + half) * k, (x1 - cx + half) * k, (y1 - cy + half) * k],
+                             outline=(255, 40, 40), width=2)
+                dc.rectangle([0, 0, a.chip, 22], fill=(0, 0, 0))
+                dc.text((4, 2), f"#{n}  {float(r['score']):.2f}  {side * 0.5:.0f}m", fill=(255, 255, 255), font=f_s)
+                chips.append(c)
+                judge_rows.append([f"{tag}#{n}", iid, r_inv["site_ko"] if "site_ko" in r_inv else r_inv["site"], date, n,
+                                   float(r["score"]), r["cls"], float(r["lat"]), float(r["lon"]), "", ""])
+            d.rectangle([0, 0, ow, 40], fill=(0, 0, 0))
+            d.text((8, 5), f"{r_inv['site']} {date}  {r_inv.get('item_type', '')}  탐지 {len(ds_)} (점수≥{a.thr})",
+                   fill=(255, 255, 255), font=f_m)
+            ov.save(out / f"{tag}_overview.jpg", quality=88)
+        if chips:
+            cols = a.cols
+            rows = (len(chips) + cols - 1) // cols
+            sheet = Image.new("RGB", (cols * (a.chip + 6) + 6, rows * (a.chip + 6) + 46), (30, 30, 30))
+            ImageDraw.Draw(sheet).text((8, 8), f"{r_inv['site']} {date}  {iid}  — 번호별로 판정표에 O/X 기입",
+                                       fill=(255, 255, 255), font=f_m)
+            for i, c in enumerate(chips):
+                sheet.paste(c, (6 + (i % cols) * (a.chip + 6), 46 + (i // cols) * (a.chip + 6)))
+            sheet.save(out / f"{tag}_chips.jpg", quality=90)
+        miss_rows.append([iid, r_inv["site"], date, len(ds_), "", ""])
+        print(f"{r_inv['site']} {date}: 탐지 {len(ds_)}개 → {tag}_chips.jpg, _overview.jpg")
+
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.worksheet.datavalidation import DataValidation
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "판정"
+    head = ["번호", "영상ID", "지역", "촬영일", "칩번호", "점수", "클래스", "위도", "경도", "판정(O/X/?)", "비고"]
+    ws.append(head)
+    for r in judge_rows:
+        ws.append(r)
+    dv = DataValidation(type="list", formula1='"O,X,?"', allow_blank=True)
+    ws.add_data_validation(dv)
+    dv.add(f"J2:J{len(judge_rows) + 300}")
+    wm = wb.create_sheet("누락")
+    wm.append(["영상ID", "지역", "촬영일", f"탐지 수(점수≥{a.thr})", "놓친 항공기 수", "비고(구름·연무 등)"])
+    for r in miss_rows:
+        wm.append(r)
+    wg = wb.create_sheet("안내")
+    for t in ["1. <지역>_<날짜>_..._chips.jpg 에서 칩마다 항공기인지 본다 (#번호, 점수, 크기 m)",
+              "2. '판정' 시트 판정 칸에 O(항공기) / X(아님) / ?(판단 불가). 모형 의심은 O로 두고 비고에 '모형 의심'",
+              "3. _overview.jpg(빨간 원=탐지)를 보며 원이 없는 항공기 수를 '누락' 시트에 기입",
+              "4. python telepix_detect.py tally <root> <run_dir>  → 날짜별 확인 수·정밀도·재현율"]:
+        wg.append([t])
+    for w in (ws, wm):
+        for c in w[1]:
+            c.font, c.fill = Font(bold=True, color="FFFFFF"), PatternFill("solid", fgColor="1F3A5F")
+        w.freeze_panes = "A2"
+    for col, wdt in zip("ABCDEFGHIJK", [44, 30, 8, 12, 7, 7, 9, 11, 11, 12, 24]):
+        ws.column_dimensions[col].width = wdt
+    wm.column_dimensions["A"].width = 30
+    wb.save(out / "review.xlsx")
+    print(f"\n저장: {out}/  (*_chips.jpg, *_overview.jpg, review.xlsx)")
+
+
+def cmd_tally(a):
+    from openpyxl import load_workbook
+    run = a.run_dir.expanduser().resolve()
+    x = run / "review" / "review.xlsx"
+    wb = load_workbook(x, data_only=True)
+    judged = defaultdict(list)
+    pts = defaultdict(list)
+    for r in wb["판정"].iter_rows(min_row=2, values_only=True):
+        if not r[0]:
+            continue
+        j = str(r[9] or "").strip().upper()
+        judged[r[1]].append((float(r[5]), j))
+        if j == "O":
+            pts[r[1]].append((r[8], r[7], r[6], r[10]))
+    miss, meta = {}, {}
+    for r in wb["누락"].iter_rows(min_row=2, values_only=True):
+        if r[0]:
+            miss[r[0]] = int(r[4]) if str(r[4] or "").strip().isdigit() else None
+            meta[r[0]] = (r[1], r[2])
+    rows, lines = [], [f"검토 집계: {run.name}"]
+    tot = defaultdict(int)
+    for iid, (site, date) in sorted(meta.items(), key=lambda kv: kv[1][1]):
+        js = judged.get(iid, [])
+        o, xx, q = (sum(1 for _, j in js if j == k) for k in ("O", "X", "?"))
+        blank = sum(1 for _, j in js if j not in ("O", "X", "?"))
+        m = miss.get(iid)
+        prec = o / (o + xx) if o + xx else float("nan")
+        rec = o / (o + m) if m is not None and o + m else float("nan")
+        rows.append({"image_id": iid, "site": site, "date": date, "detected": len(js), "O": o, "X": xx, "?": q,
+                     "미판정": blank, "놓침": "" if m is None else m, "확인_항공기수": "" if m is None else o + m,
+                     "정밀도": round(prec, 3), "재현율": round(rec, 3)})
+        for k, v in (("O", o), ("X", xx), ("miss", m or 0)):
+            tot[k] += v
+        lines.append(f"  {site} {date}: 탐지 {len(js):>3}  O {o:>3}  X {xx:>3}  ?{q}  놓침 {'-' if m is None else m:>3}"
+                     f"  → 확인 항공기 {'-' if m is None else o + m:>3}  정밀도 {prec:.2f}  재현율 {rec:.2f}"
+                     + (f"  (미판정 {blank})" if blank else ""))
+        if pts.get(iid):
+            feats = [{"type": "Feature", "geometry": {"type": "Point", "coordinates": [lon, lat]},
+                      "properties": {"cls": cls, "note": note or ""}} for lon, lat, cls, note in pts[iid]]
+            (run / "review" / "gt_draft" / f"{iid}.geojson").write_text(
+                json.dumps({"type": "FeatureCollection", "features": feats}, ensure_ascii=False), encoding="utf-8")
+    if tot["O"] + tot["X"]:
+        lines.append(f"\n전체 정밀도 {tot['O'] / (tot['O'] + tot['X']):.3f}"
+                     + (f" · 재현율 {tot['O'] / (tot['O'] + tot['miss']):.3f}" if tot["O"] + tot["miss"] else ""))
+    sc = sorted(s for js in judged.values() for s, j in js if j in ("O", "X"))
+    if sc:
+        lines.append("점수 기준별 정밀도: " + "  ".join(
+            f"≥{t}: {sum(1 for js in judged.values() for s, j in js if s >= t and j == 'O') / max(1, sum(1 for js in judged.values() for s, j in js if s >= t and j in ('O', 'X'))):.2f}"
+            for t in (0.2, 0.3, 0.4, 0.5, 0.6, 0.7)))
+    txt = "\n".join(lines)
+    print(txt)
+    (run / "review" / "tally.txt").write_text(txt, encoding="utf-8")
+    with (run / "review" / "tally.csv").open("w", encoding="utf-8-sig", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]) if rows else ["image_id"])
+        w.writeheader()
+        w.writerows(rows)
+    print(f"\n저장: {run}/review/tally.txt, tally.csv, gt_draft/<영상ID>.geojson (O 판정 점 — 놓친 항공기를 QGIS로 추가하면 _gt 로 사용)")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(required=True)
@@ -461,6 +643,22 @@ def main():
     e.add_argument("--default-cls", default="", help="cls 필드가 빈 점에 줄 클래스 (aircraft/vessel)")
     e.add_argument("--margin", type=float, default=2, help="점-박스 매칭 여유(화소)")
     e.set_defaults(func=cmd_eval)
+    r = sp.add_parser("review", help="탐지 확인용 이미지(칩 모음·개관도)와 판정표 생성")
+    r.add_argument("root", type=Path)
+    r.add_argument("run_dir", type=Path)
+    r.add_argument("--thr", type=float, default=0.2, help="확인할 최소 점수 (낮게 두면 놓친 후보도 보임)")
+    r.add_argument("--cls", default="aircraft")
+    r.add_argument("--ids", nargs="*")
+    r.add_argument("--chip", type=int, default=200, help="칩 한 장 화소")
+    r.add_argument("--context", type=float, default=1.5, help="박스 크기 대비 주변 포함 배수(반폭)")
+    r.add_argument("--min-chip", type=float, default=120, help="칩 최소 범위(원본 화소)")
+    r.add_argument("--cols", type=int, default=6)
+    r.add_argument("--overview-px", type=int, default=2400)
+    r.set_defaults(func=cmd_review)
+    t = sp.add_parser("tally", help="판정표 집계 → 날짜별 확인 수·정밀도·재현율")
+    t.add_argument("root", type=Path)
+    t.add_argument("run_dir", type=Path)
+    t.set_defaults(func=cmd_tally)
     a = ap.parse_args()
     a.func(a)
 
