@@ -73,6 +73,20 @@ def match_boxes(dets: list[dict], items: list[tuple]) -> list[tuple]:
     return out
 
 
+def gt_points_typed(p: Path, ds, default_type: str):
+    """정답 점 + 기종. 기종 없는 점('aircraft')은 지역 기본 기종, 헬기는 제외."""
+    out = []
+    for f in read_geojson(p):
+        if not (f.get("geometry") and f["geometry"]["type"] == "Point"):
+            continue
+        c = str((f.get("properties") or {}).get("cls") or "aircraft").strip()
+        if CLS_ALIAS.get(c) != "aircraft":
+            continue
+        out.append((f["geometry"]["coordinates"][:2], default_type if c in ("aircraft", "항공기") else c))
+    xy = lonlat_to_px(ds, [c[0][0] for c in out], [c[0][1] for c in out])
+    return [(x, y, t) for (x, y), (_, t) in zip(xy, out)]
+
+
 def gt_points(p: Path, ds):
     feats = [f for f in read_geojson(p) if f.get("geometry") and f["geometry"]["type"] == "Point"]
     feats = [f for f in feats if CLS_ALIAS.get(str((f.get("properties") or {}).get("cls") or "aircraft").strip()) == "aircraft"]
@@ -83,12 +97,12 @@ def gt_points(p: Path, ds):
 # ----------------------------------------------------------------- 타일
 def labels_in(boxes, x0, y0, size, min_vis):
     keep = []
-    for bx0, by0, bx1, by1 in boxes:
+    for bx0, by0, bx1, by1, *c in boxes:
         ix0, iy0, ix1, iy1 = max(bx0, x0), max(by0, y0), min(bx1, x0 + size), min(by1, y0 + size)
         if ix1 <= ix0 or iy1 <= iy0:
             continue
         if (ix1 - ix0) * (iy1 - iy0) / max((bx1 - bx0) * (by1 - by0), 1e-6) >= min_vis:
-            keep.append((ix0 - x0, iy0 - y0, ix1 - x0, iy1 - y0))
+            keep.append((ix0 - x0, iy0 - y0, ix1 - x0, iy1 - y0, c[0] if c else 0))
     return keep
 
 
@@ -146,6 +160,12 @@ def cmd_build(a):
                 return float(v)
         return default
     T = a.tile
+    site_default = dict(kv.split("=") for kv in (a.site_default or []))
+    type_box = {k: float(v) for k, v in (kv.split("=") for kv in (a.type_box_m or []))}
+    type_n = defaultdict(lambda: defaultdict(int))
+    if a.types and a.rp_n:
+        print("기종 모드: RarePlanes 는 기종 라벨이 없어 섞지 않습니다 (--rp-n 0)")
+        a.rp_n = 0
     stats, used, skipped = defaultdict(lambda: defaultdict(int)), [], []
     for iid in ids:
         r_inv = inv[iid]
@@ -160,7 +180,30 @@ def cmd_build(a):
         pos, neg, unk = (list(dict.fromkeys(tuple(round(v) for v in b) for b in j[k])) for k in ("O", "X", "?"))
         with rasterio.open(root / r_inv["tif"]) as ds:
             n_auto = 0
-            if gt_p.exists():
+            if a.types:                                     # 기종 모드: 정답 점의 기종으로만 라벨 (판정표 O 박스는 기종이 없어 안 씀)
+                if not gt_p.exists():
+                    skipped.append(f"{date} {iid}  (기종 모드는 _gt 정답 필요)")
+                    continue
+                pos = []
+                tp = gt_points_typed(gt_p, ds, site_default.get(site, "unknown"))
+                for gx, gy, t in tp:
+                    if t in a.types:
+                        hb = type_box.get(t, a.box_m) / GSD / 2
+                        pos.append((gx - hb, gy - hb, gx + hb, gy + hb, a.types.index(t)))
+                        type_n[split][t] += 1
+                    else:                                   # 미상·목록 밖 기종: 그 주변 타일은 건너뜀(틀린 라벨 방지)
+                        hb = a.box_m / GSD / 2
+                        unk.append((gx - hb, gy - hb, gx + hb, gy + hb))
+                        type_n[split]["(제외) " + t] += 1
+                gpts = [(x, y) for x, y, _ in tp]
+                if split == "train":
+                    m = a.auto_neg_margin
+                    for b in auto.get(iid, []):
+                        if not any(b[0] - m <= gx <= b[2] + m and b[1] - m <= gy <= b[3] + m for gx, gy in gpts) \
+                                and not any(abs(b[0] - c[0]) < 2 and abs(b[1] - c[1]) < 2 for c in neg):
+                            neg.append(tuple(round(v) for v in b))
+                            n_auto += 1
+            elif gt_p.exists():
                 gpts = list(gt_points(gt_p, ds))
                 for gx, gy in gpts:
                     if not any(b[0] - 4 <= gx <= b[2] + 4 and b[1] - 4 <= gy <= b[3] + 4 for b in pos):
@@ -180,9 +223,11 @@ def cmd_build(a):
                 from rasterio.warp import transform
                 xs, ys = zip(*[ds.transform * (x, y) for x, y in zip(cx, cy)]) if pos else ((), ())
                 lons, lats = transform(ds.crs, "EPSG:4326", list(xs), list(ys)) if pos else ([], [])
+                names = a.types or ["aircraft"]
                 (out / "gt" / f"{iid}.geojson").write_text(json.dumps({"type": "FeatureCollection", "features": [
-                    {"type": "Feature", "geometry": {"type": "Point", "coordinates": [lo, la]}, "properties": {"cls": "aircraft"}}
-                    for lo, la in zip(lons, lats)]}), encoding="utf-8")
+                    {"type": "Feature", "geometry": {"type": "Point", "coordinates": [lo, la]},
+                     "properties": {"cls": names[b[4]] if len(b) > 4 else "aircraft"}}
+                    for lo, la, b in zip(lons, lats, pos)]}), encoding="utf-8")
             bands, lo, hi = stretch_params(ds)
             W, H = ds.width, ds.height
             R = int(round(T / a.upscale))                  # 원본에서 잘라낼 범위(화소). 확대 입력이면 T 보다 작다
@@ -214,7 +259,7 @@ def cmd_build(a):
                 name = f"tpx_{r_inv['site']}_{date}_{iid[-12:]}_{k:04d}"
                 Image.fromarray(img).save(out / "images" / split / f"{name}.png")
                 (out / "labels" / split / f"{name}.txt").write_text(
-                    "".join(f"0 {(b[0] + b[2]) / 2 / R:.6f} {(b[1] + b[3]) / 2 / R:.6f} {(b[2] - b[0]) / R:.6f} "
+                    "".join(f"{b[4]} {(b[0] + b[2]) / 2 / R:.6f} {(b[1] + b[3]) / 2 / R:.6f} {(b[2] - b[0]) / R:.6f} "
                             f"{(b[3] - b[1]) / R:.6f}\n" for b in keep))
                 stats[split]["pos_tiles" if keep else "neg_tiles"] += 1
                 n_t += 1
@@ -242,11 +287,14 @@ def cmd_build(a):
                 (out / "images" / "train" / f"rp_{p.name}").symlink_to(p)
                 (out / "labels" / "train" / f"rp_{p.stem}.txt").symlink_to(lab)
                 n_rp += 1
-    (out / "data.yaml").write_text(f"path: {out}\ntrain: images/train\nval: images/val\nnames:\n  0: aircraft\n", encoding="utf-8")
+    names = a.types or ["aircraft"]
+    (out / "data.yaml").write_text(f"path: {out}\ntrain: images/train\nval: images/val\nnames:\n"
+                                   + "".join(f"  {i}: {n}\n" for i, n in enumerate(names)), encoding="utf-8")
     val_ids = [u.split()[3] for u in used if u.startswith("val")]
     (out / "val_ids.txt").write_text("\n".join(val_ids), encoding="utf-8")
     info = {"train": dict(stats["train"]), "val": dict(stats["val"]), "rareplanes_tiles": n_rp,
-            "repeat": a.repeat, "val_dates": a.val_dates, "box_m": a.box_m, "upscale": a.upscale, "runs": [str(r) for r in runs]}
+            "repeat": a.repeat, "val_dates": a.val_dates, "box_m": a.box_m, "upscale": a.upscale, "runs": [str(r) for r in runs],
+            "types": a.types or [], "type_box_m": type_box, "type_counts": {k: dict(v) for k, v in type_n.items()}}
     (out / "build.json").write_text(json.dumps(info, ensure_ascii=False, indent=1), encoding="utf-8")
     print("\n".join(used))
     if skipped:
@@ -255,6 +303,12 @@ def cmd_build(a):
           f" · 배경 {stats['train']['neg_tiles']} (×{a.repeat}) + RarePlanes {n_rp}")
     print(f"검증: 영상 {stats['val']['images']} · 항공기 {stats['val']['aircraft']} · 양성 타일 {stats['val']['pos_tiles']}"
           f" · 배경 {stats['val']['neg_tiles']}")
+    if a.types:
+        for sp_ in ("train", "val"):
+            print(f"기종 {sp_}: " + ", ".join(f"{k} {v}" for k, v in sorted(type_n[sp_].items())))
+        few = [t for t in a.types if type_n["train"][t] < 30]
+        if few:
+            print(f"주의: 학습 항공기 30대 미만 기종 {few} — 기종 분류 신뢰도 낮음")
     print(f"저장: {out}/data.yaml")
 
 
@@ -323,6 +377,11 @@ def main():
     b.add_argument("--auto-neg-thr", type=float, default=0.5, help="자동 오답으로 쓸 최소 점수")
     b.add_argument("--auto-neg-margin", type=float, default=6, help="박스 바깥으로 이만큼(px) 안에 정답 점이 있으면 오답으로 보지 않음")
     b.add_argument("--min-vis", type=float, default=0.4)
+    b.add_argument("--types", nargs="*", help="기종 모드: 클래스로 쓸 기종, 예: fighter aircraft_an2 (정답 점의 cls). 목록 밖·미상은 제외")
+    b.add_argument("--type-box-m", nargs="*", default=["fighter=15", "aircraft_an2=19", "transport_aircraft=35"],
+                   help="기종별 박스 한 변(m). 전투기 길이 12~15m, An-2 날개폭 18m")
+    b.add_argument("--site-default", nargs="*", default=["gwail=fighter", "taetan=aircraft_an2"],
+                   help="기종 없는 정답 점의 지역 기본 기종")
     b.add_argument("--seed", type=int, default=0)
     b.add_argument("--overwrite", action="store_true")
     b.set_defaults(func=cmd_build)

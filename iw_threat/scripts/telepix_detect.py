@@ -145,6 +145,9 @@ class YOLODet:
         self.model = YOLO(str(Path(weights).expanduser()))
         self.dev = device
         self.names = {int(k): CLS_ALIAS.get(str(v), str(v)) for k, v in self.model.names.items()}
+        # 기종 모델(fighter/aircraft_an2…)이면 원래 이름을 기종(type)으로 남김. 단일 'aircraft' 모델은 빈 값
+        self.types = {int(k): (str(v) if str(v) in CLS_ALIAS and str(v) not in ("aircraft", "vessel") else "")
+                      for k, v in self.model.names.items()}
 
     def __call__(self, imgs: list[np.ndarray], thr: float):
         res = self.model.predict([i[..., ::-1].copy() for i in imgs], conf=thr, imgsz=imgs[0].shape[0],
@@ -152,7 +155,7 @@ class YOLODet:
         dets = []
         for r in res:
             b = r.boxes
-            dets.append([(self.names[int(c)], float(s), xy) for xy, s, c in
+            dets.append([(self.names[int(c)], float(s), xy, self.types[int(c)]) for xy, s, c in
                          zip(b.xyxy.tolist(), b.conf.tolist(), b.cls.tolist())])
         return dets
 
@@ -264,7 +267,8 @@ def cmd_detect(a):
 
             def flush():
                 for (c, r), dd in zip(pos, det(batch, a.thr)):
-                    raw.extend((cl, s, [b[0] / up + c, b[1] / up + r, b[2] / up + c, b[3] / up + r]) for cl, s, b in dd)
+                    raw.extend((cl, s, [b[0] / up + c, b[1] / up + r, b[2] / up + c, b[3] / up + r], *rest)
+                               for cl, s, b, *rest in dd)
 
             for c0, r0, rgb in tiles(ds, src, int(round(a.overlap / up))):
                 if src != a.tile:
@@ -282,21 +286,22 @@ def cmd_detect(a):
             if aoi_polys:                                   # 관심 시설 범위(비행장·항만) 안만 남김
                 px = [lonlat_to_px(ds, [q[0] for q in poly], [q[1] for q in poly]) for poly in aoi_polys]
                 kept = [k_ for k_ in kept if any(in_poly((k_[2][0] + k_[2][2]) / 2, (k_[2][1] + k_[2][3]) / 2, pp) for pp in px)]
-            for cl, s, (x0, y0, x1, y1) in kept:
+            for cl, s, (x0, y0, x1, y1), *rest in kept:
                 lon, lat = to_lonlat(ds, [x0, x1, x1, x0, (x0 + x1) / 2], [y0, y0, y1, y1, (y0 + y1) / 2])
                 rows.append({"image_id": im["id"], "site": im["site"], "acquired": im["acquired"], "cls": cl,
                              "score": round(s, 4), "x0": round(x0, 1), "y0": round(y0, 1), "x1": round(x1, 1),
-                             "y1": round(y1, 1), "lon": round(lon[4], 6), "lat": round(lat[4], 6)})
+                             "y1": round(y1, 1), "lon": round(lon[4], 6), "lat": round(lat[4], 6),
+                             "type": rest[0] if rest else ""})
                 ring = [[round(lon[i], 7), round(lat[i], 7)] for i in (0, 1, 2, 3, 0)]
                 feats.append({"type": "Feature", "geometry": {"type": "Polygon", "coordinates": [ring]},
-                              "properties": {"image_id": im["id"], "cls": cl, "score": round(s, 3)}})
+                              "properties": {"image_id": im["id"], "cls": cl, "type": rest[0] if rest else "", "score": round(s, 3)}})
         n = defaultdict(int)
-        for cl, s, _ in kept:
+        for cl, s, _, *rest in kept:
             if s >= a.report_thr:
-                n[cl] += 1
+                n[(rest[0] if rest and rest[0] else cl)] += 1
         print(f"[{k}/{len(imgs)}] {im['site']} {im['acquired'][:10]}  타일 {n_tile}  후보 {len(raw)} → {len(kept)}  "
               f"(점수≥{a.report_thr}: " + ", ".join(f"{c} {v}" for c, v in sorted(n.items())) + f")  NMS {iou}  {time.time()-t0:.0f}s")
-    keys = ["image_id", "site", "acquired", "cls", "score", "x0", "y0", "x1", "y1", "lon", "lat"]
+    keys = ["image_id", "site", "acquired", "cls", "score", "x0", "y0", "x1", "y1", "lon", "lat", "type"]
     with (out / "detections.csv").open("w", encoding="utf-8-sig", newline="") as f:
         w = csv.DictWriter(f, fieldnames=keys)
         w.writeheader()
@@ -387,6 +392,8 @@ def cmd_eval(a):
     thrs = [round(t, 2) for t in np.arange(0.05, 0.96, 0.05)]
     counts = defaultdict(lambda: defaultdict(list))        # cls → thr → [(pred, gt)]
     per_site = defaultdict(lambda: {"st": [], "npos": 0, "n": 0})   # (지역, cls) → 매칭 결과
+    site_default = dict(kv.split("=") for kv in (a.site_default or []))
+    type_data = []                                         # 기종 평가용 (영상, 지역, 정답 점+기종, 탐지+기종)
     for p in files:
         iid = next((i for i in inv if p.stem == i or p.stem.startswith(i)), None)
         if not iid:
@@ -407,6 +414,17 @@ def cmd_eval(a):
                 aoi.append(lonlat_to_px(ds, [q[0] for q in poly], [q[1] for q in poly]))
         gts = [(x, y, c) for (x, y), (_, c) in zip(pxy, pts)]
         inside = (lambda x, y: any(in_poly(x, y, poly) for poly in aoi)) if aoi else (lambda x, y: True)
+        raw_t = []
+        for f in feats:
+            if f.get("geometry") and f["geometry"]["type"] == "Point":
+                c0 = str((f.get("properties") or {}).get("cls") or a.default_cls).strip()
+                if CLS_ALIAS.get(c0):
+                    raw_t.append(site_default.get(inv[iid]["site"], "unknown") if c0 in ("aircraft", "항공기") else c0)
+        if any(r.get("type") for r in dets.get(iid, [])):
+            type_data.append((iid, inv[iid]["site"], [(x, y, t) for (x, y, c), t in zip(gts, raw_t) if c == "aircraft"],
+                              [(float(r["score"]), *(float(r[k]) for k in ("x0", "y0", "x1", "y1")), r.get("type", ""))
+                               for r in dets.get(iid, []) if r["cls"] == "aircraft"
+                               and inside((float(r["x0"]) + float(r["x1"])) / 2, (float(r["y0"]) + float(r["y1"])) / 2)]))
         dd = []
         for r in dets.get(iid, []):
             x0, y0, x1, y1 = (float(r[k]) for k in ("x0", "y0", "x1", "y1"))
@@ -471,6 +489,8 @@ def cmd_eval(a):
                                                  sum(1 for s_, k in v["st"] if s_ >= t and not k))]), default=(0, 0, 0, 0))
             lines.append(f"  {site:8} [{cls}] 영상 {v['n']} · 정답 {v['npos']} · AP50 {ap_of(v['st'], v['npos']):.3f} · "
                          f"최고 F1 {f1:.3f} @{t} (정밀도 {tp / max(tp + fp, 1):.2f}, 재현율 {tp / max(v['npos'], 1):.2f})")
+    if type_data:
+        lines += type_report(type_data, a.type_thr, a.margin)
     txt = "\n".join(lines)
     print(txt)
     (run / "eval.txt").write_text(txt, encoding="utf-8")
@@ -480,6 +500,50 @@ def cmd_eval(a):
             w.writeheader()
             w.writerows(img_rows)
     print(f"\n저장: {run}/eval.txt, eval_images.csv")
+
+
+TYPE_KO = {"fighter": "전투기", "aircraft_an2": "An-2", "transport_aircraft": "수송·대형", "unknown": "미상", "": "-"}
+
+
+def type_report(type_data, thr, margin):
+    """기종 평가: 점수 thr 이상 탐지와 정답 점을 매칭한 뒤 (정답 기종, 예측 기종) 혼동표.
+    지역별 정확도를 같이 보여 '배경(비행장)으로 기종을 맞히는' 지름길 학습을 점검."""
+    conf = defaultdict(int)
+    site_acc = defaultdict(lambda: [0, 0])                 # (지역, 정답 기종) → [맞음, 매칭 수]
+    miss = defaultdict(int)
+    for iid, site, gts, dets in type_data:
+        d = sorted([t for t in dets if t[0] >= thr], key=lambda t: -t[0])
+        used = [False] * len(gts)
+        for s, x0, y0, x1, y1, ty in d:
+            cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+            cand = [(((gx - cx) ** 2 + (gy - cy) ** 2), i) for i, (gx, gy, _) in enumerate(gts)
+                    if not used[i] and x0 - margin <= gx <= x1 + margin and y0 - margin <= gy <= y1 + margin]
+            if not cand:
+                conf[("(오탐)", ty)] += 1
+                continue
+            i = min(cand)[1]
+            used[i] = True
+            gt_t = gts[i][2]
+            conf[(gt_t, ty)] += 1
+            site_acc[(site, gt_t)][1] += 1
+            site_acc[(site, gt_t)][0] += int(gt_t == ty)
+        for (gx, gy, t), u in zip(gts, used):
+            if not u:
+                miss[t] += 1
+    gt_types = sorted({k[0] for k in conf if k[0] != "(오탐)"} | set(miss))
+    pr_types = sorted({k[1] for k in conf})
+    out = [f"\n기종 평가 (점수 ≥ {thr}, 행 = 정답 기종, 열 = 예측 기종)"]
+    out.append("  " + "정답\\예측".ljust(10) + "".join(TYPE_KO.get(t, t).rjust(8) for t in pr_types) + "    놓침   기종 정확도")
+    for g in gt_types + ["(오탐)"]:
+        row = [conf.get((g, p_), 0) for p_ in pr_types]
+        tot = sum(row)
+        acc = f"{conf.get((g, g), 0) / tot:.2f}" if tot and g != "(오탐)" else "-"
+        out.append("  " + TYPE_KO.get(g, g).ljust(10) + "".join(str(v).rjust(8) for v in row)
+                   + str(miss.get(g, "") if g != "(오탐)" else "").rjust(7) + acc.rjust(10))
+    out.append("  지역별 기종 정확도 (탐지된 것 중 기종이 맞은 비율 — 지역마다 크게 다르면 배경으로 맞힌 것일 수 있음)")
+    for (site, g), (ok, n) in sorted(site_acc.items()):
+        out.append(f"    {site:8} {TYPE_KO.get(g, g):8} {ok}/{n} = {ok / max(n, 1):.2f}")
+    return out
 
 
 # ----------------------------------------------------------------- review (확인용 이미지 + 판정표)
@@ -695,6 +759,9 @@ def main():
     e.add_argument("--gt", type=Path, help="정답 폴더 (기본 <root>/_gt)")
     e.add_argument("--default-cls", default="", help="cls 필드가 빈 점에 줄 클래스 (aircraft/vessel)")
     e.add_argument("--margin", type=float, default=2, help="점-박스 매칭 여유(화소)")
+    e.add_argument("--type-thr", type=float, default=0.4, help="기종 평가에 쓸 점수 기준 (기종 모델일 때만)")
+    e.add_argument("--site-default", nargs="*", default=["gwail=fighter", "taetan=aircraft_an2"],
+                   help="기종 없는 정답 점의 지역 기본 기종")
     e.set_defaults(func=cmd_eval)
     r = sp.add_parser("review", help="탐지 확인용 이미지(칩 모음·개관도)와 판정표 생성")
     r.add_argument("root", type=Path)
