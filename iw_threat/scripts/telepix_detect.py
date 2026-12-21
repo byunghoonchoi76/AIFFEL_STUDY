@@ -372,6 +372,7 @@ def cmd_eval(a):
     img_rows = []
     thrs = [round(t, 2) for t in np.arange(0.05, 0.96, 0.05)]
     counts = defaultdict(lambda: defaultdict(list))        # cls → thr → [(pred, gt)]
+    per_site = defaultdict(lambda: {"st": [], "npos": 0, "n": 0})   # (지역, cls) → 매칭 결과
     for p in files:
         iid = next((i for i in inv if p.stem == i or p.stem.startswith(i)), None)
         if not iid:
@@ -402,6 +403,7 @@ def cmd_eval(a):
             d = sorted([t for t in dd if t[0] == cls], key=lambda t: -t[1])
             used = [False] * len(g)
             m = a.margin
+            st_img = []
             for _, s, x0, y0, x1, y1 in d:
                 cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
                 best, bi = None, -1
@@ -413,11 +415,22 @@ def cmd_eval(a):
                 if bi >= 0:
                     used[bi] = True
                 per_cls[cls]["st"].append((s, int(bi >= 0)))
+                st_img.append((s, int(bi >= 0)))
             per_cls[cls]["npos"] += len(g)
+            ps = per_site[(inv[iid]["site"], cls)]
+            ps["st"] += st_img
+            ps["npos"] += len(g)
+            ps["n"] += 1
+            if not g and not d:
+                continue
             for t in thrs:
                 counts[cls][t].append((sum(1 for x in d if x[1] >= t), len(g)))
             img_rows.append({"image_id": iid, "site": inv[iid]["site"], "acquired": inv[iid]["acquired"][:10],
-                             "cls": cls, "gt": len(g), **{f"pred@{t}": sum(1 for x in d if x[1] >= t) for t in (0.1, 0.2, 0.3, 0.5)}})
+                             "cls": cls, "gt": len(g), **{k: v for t in (0.3, 0.5, 0.6, 0.7) for k, v in (
+                                 (f"pred@{t}", sum(1 for q, _ in st_img if q >= t)),
+                                 (f"tp@{t}", sum(k_ for q, k_ in st_img if q >= t)),
+                                 (f"P@{t}", round(sum(k_ for q, k_ in st_img if q >= t) / max(1, sum(1 for q, _ in st_img if q >= t)), 3)),
+                                 (f"R@{t}", round(sum(k_ for q, k_ in st_img if q >= t) / max(1, len(g)), 3)))}})
 
     lines = [f"평가: {run.name}  ·  정답 영상 {len({r['image_id'] for r in img_rows})}장  ·  매칭: 점이 박스(+{a.margin}px) 안"]
     for cls, v in per_cls.items():
@@ -434,6 +447,16 @@ def cmd_eval(a):
         lines.append(f"  최고 F1 {f1:.3f} @점수 {t}  (정밀도 {tp/max(tp+fp,1):.2f}, 재현율 {tp/max(v['npos'],1):.2f})")
         if tm is not None:
             lines.append(f"  영상별 수량 오차 최소 MAE {maes[tm]:.2f}대 @점수 {tm}   (참고: @0.3 → {maes.get(0.3, float('nan')):.2f}대)")
+    if len({k[0] for k, v in per_site.items() if v["npos"]}) > 1:
+        lines.append("\n지역별")
+        for (site, cls), v in sorted(per_site.items()):
+            if not v["npos"]:
+                continue
+            f1, t, tp, fp = max(((2 * tp / max(tp + fp + v["npos"], 1), t, tp, fp) for t in thrs
+                                 for tp, fp in [(sum(1 for s_, k in v["st"] if s_ >= t and k),
+                                                 sum(1 for s_, k in v["st"] if s_ >= t and not k))]), default=(0, 0, 0, 0))
+            lines.append(f"  {site:8} [{cls}] 영상 {v['n']} · 정답 {v['npos']} · AP50 {ap_of(v['st'], v['npos']):.3f} · "
+                         f"최고 F1 {f1:.3f} @{t} (정밀도 {tp / max(tp + fp, 1):.2f}, 재현율 {tp / max(v['npos'], 1):.2f})")
     txt = "\n".join(lines)
     print(txt)
     (run / "eval.txt").write_text(txt, encoding="utf-8")
