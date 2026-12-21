@@ -39,7 +39,8 @@ import numpy as np
 PROMPTS = {"aircraft": ["airplane", "fighter jet"], "vessel": ["ship", "boat"]}
 CLS_ALIAS = {
     "aircraft": "aircraft", "항공기": "aircraft", "fighter": "aircraft", "bomber": "aircraft",
-    "transport_aircraft": "aircraft", "aircraft_an2": "aircraft", "helicopter": "aircraft",
+    "transport_aircraft": "aircraft", "aircraft_an2": "aircraft", "unknown": "aircraft",
+    "helicopter": "helicopter",   # 헬기는 고정익 탐지 정답에서 제외 (분석관 판독 원칙)
     "vessel": "vessel", "선박": "vessel", "함정": "vessel", "patrol_boat": "vessel", "fast_attack_craft": "vessel",
     "missile_boat": "vessel", "landing_craft": "vessel", "hovercraft": "vessel", "submarine": "vessel",
     "semi_submersible": "vessel", "support_ship": "vessel",

@@ -64,7 +64,7 @@ def cmd_targets(a):
             g = json.loads(p.read_text(encoding="utf-8"))
             obs[p.stem] = [tuple(f["geometry"]["coordinates"][:2]) for f in g.get("features", [])
                            if f.get("geometry", {}).get("type") == "Point"
-                           and str((f.get("properties") or {}).get("cls") or "aircraft") in ("aircraft", "fighter", "aircraft_an2",
+                           and str((f.get("properties") or {}).get("cls") or "aircraft") in ("aircraft", "fighter", "aircraft_an2", "unknown",
                                                                                                "transport_aircraft", "bomber")]
             obs.setdefault(p.stem, [])                   # 빈 파일 = 0대 (관측했고 없었음)
     else:
