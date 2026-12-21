@@ -73,11 +73,20 @@ def run_image(model, ds, pts, cls, a, pm):
                if j != i and 0 <= qx - x0 < C and 0 <= qy - y0 < C][: a.max_neg]
         prompt = [[cx, cy]] + [list(q) for q in neg]
         labels = [1] + [0] * len(neg)
-        res = model.predict(source=np.ascontiguousarray(img[:, :, ::-1]), points=[prompt], labels=[labels],
-                            imgsz=a.imgsz, verbose=False, device=a.device)
+        B = a.box_m / pm / 2
+        box = [max(0, cx - B), max(0, cy - B), min(C - 1, cx + B), min(C - 1, cy + B)]
+        if a.prompt == "box":   # 점 둘레 고정 크기 박스: 동체만 잡히는 문제 완화
+            res = model.predict(source=np.ascontiguousarray(img[:, :, ::-1]), bboxes=[box],
+                                imgsz=a.imgsz, verbose=False, device=a.device)
+        else:
+            res = model.predict(source=np.ascontiguousarray(img[:, :, ::-1]), points=[prompt], labels=[labels],
+                                imgsz=a.imgsz, verbose=False, device=a.device)
         m = res[0].masks.data[0].cpu().numpy() > 0.5 if res and res[0].masks is not None and len(res[0].masks.data) else None
         if m is not None and m.shape != (C, C):
             m = cv2.resize(m.astype("uint8"), (C, C), interpolation=cv2.INTER_NEAREST) > 0
+        if m is not None and a.prompt == "box":   # 박스 밖(이웃 항공기)은 잘라냄
+            keep = np.zeros_like(m); keep[int(box[1]):int(box[3]) + 1, int(box[0]):int(box[2]) + 1] = True
+            m = m & keep
         rec = {"i": i, "px": px, "py": py, "cls": cls[i], "x0": x0, "y0": y0, "C": C, "img": img, "mask": None,
                "area_m2": 0.0, "long_m": 0.0, "short_m": 0.0, "flag": "empty"}
         if m is not None and m.any():
@@ -148,7 +157,7 @@ def review_sheet(recs, path: Path, title: str, cell=128, cols=10):
         tile = Image.fromarray(im).resize((cell, cell), Image.NEAREST)
         x, y = (k % cols) * cell, 24 + (k // cols) * (cell + 16)
         sheet.paste(tile, (x, y))
-        lab = f"#{r['i']} {r['long_m']:.0f}x{r['short_m']:.0f}m" + (f" {FLAG_KO[r['flag']]}" if r["flag"] else "")
+        lab = f"#{r['i']} {r['long_m']:.0f}x{r['short_m']:.0f}m" + (f" {r['flag']}" if r["flag"] else "")  # 확인용 이미지는 영문(글꼴 문제)
         d.text((x + 3, y + cell + 2), lab, fill=(240, 90, 90) if r["flag"] else (200, 200, 200))
     sheet.save(path, quality=88)
 
@@ -163,6 +172,9 @@ def main():
     ap.add_argument("--model", default="sam2.1_b.pt", help="sam2.1_b.pt(기본) · sam2.1_l.pt · mobile_sam.pt")
     ap.add_argument("--crop-m", type=float, default=60, help="항공기 하나를 볼 때 잘라내는 범위(m). An-2 날개폭 18m")
     ap.add_argument("--imgsz", type=int, default=1024)
+    ap.add_argument("--prompt", choices=["point", "box"], default="box",
+                    help="box(기본): 점 둘레 --box-m 크기 박스로 프롬프트 · point: 점 + 이웃 음성 점")
+    ap.add_argument("--box-m", type=float, default=22, help="박스 프롬프트 한 변(m). An-2 날개폭 18m → 22, 전투기만이면 16")
     ap.add_argument("--max-neg", type=int, default=8, help="음성 점(이웃 항공기) 최대 개수")
     ap.add_argument("--min-area", type=float, default=15, help="이보다 작은 마스크는 확인 필요(m²)")
     ap.add_argument("--max-area", type=float, default=400, help="이보다 큰 마스크는 확인 필요(m²). An-2 약 70~110m²")
@@ -195,7 +207,9 @@ def main():
         med = (f"정상 마스크 중앙값 {np.median([r['long_m'] for r in ok]):.1f}x{np.median([r['short_m'] for r in ok]):.1f}m, "
                f"{np.median([r['area_m2'] for r in ok]):.0f}m²") if ok else "정상 마스크 없음"
         title = f"{r_inv['site']} {r_inv['acquired'][:10]} {iid} · 항공기 {len(recs)} · 확인 필요 {nf} · {med}"
-        review_sheet(recs, out / "_review" / f"{iid}.jpg", title)
+        med_en = (f"median ok {np.median([r['long_m'] for r in ok]):.1f}x{np.median([r['short_m'] for r in ok]):.1f}m" if ok else "no ok mask")
+        review_sheet(recs, out / "_review" / f"{iid}.jpg",
+                     f"{r_inv['site']} {r_inv['acquired'][:10]} {iid} | aircraft {len(recs)} | flagged {nf} | {med_en} | prompt {a.prompt}")
         print(title, flush=True)
         for r in recs:
             rows.append({"image_id": iid, "site": r_inv["site"], "date": r_inv["acquired"][:10], "point": r["i"], "cls": r["cls"],
@@ -208,7 +222,8 @@ def main():
         w.writerows(rows)
     by = {}
     for r in rows:
-        by[r["flag"]] = by.get(r["flag"], 0) + 1
+        if r["flag"] != FLAG_KO[""]:
+            by[r["flag"]] = by.get(r["flag"], 0) + 1
     print(f"\n전체 항공기 {tot['n']} · 확인 필요 {tot['flag']} ({', '.join(f'{k} {v}' for k, v in sorted(by.items(), key=lambda kv: -kv[1]))})")
     print(f"저장: {out}/<영상ID>.geojson, summary.csv, _review/<영상ID>.jpg")
 
