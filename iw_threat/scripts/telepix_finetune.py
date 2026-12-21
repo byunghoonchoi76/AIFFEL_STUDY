@@ -1,0 +1,297 @@
+"""텔레픽스 영상 추가 학습 — 분석관 판정(O/X)과 정답 점을 YOLO 학습 데이터로 바꿔 RarePlanes 모델을 미세조정.
+
+1) 학습 데이터 만들기
+  python telepix_finetune.py build ~/imagery_telepix ~/imagery_telepix/_detect/yolo_v1_gwail ~/datasets/tpx_ft_v1 \
+      --val-dates 2026-10-11 2023-04-08
+    - 정답(양성): review.xlsx 의 O 박스 + _gt/<영상ID>.geojson 의 점(놓친 항공기, 고정 크기 박스로 변환)
+    - 배경(음성): X 박스 주변 타일 + 영상별 무작위 배경 타일   ('?' 가 들어간 타일은 버림)
+    - 학습/검증은 촬영일 단위로 나눔. 검증 날짜 영상은 학습에 전혀 쓰지 않음
+    - RarePlanes 타일 일부를 섞어 기존 성능이 무너지지 않게 함
+    - 정답이 완전한 영상만 씀: _gt/<영상ID>.geojson 이 있거나, '누락' 시트에 0 을 적은 영상
+      (놓친 항공기가 표시되지 않은 영상을 쓰면 그 항공기를 '배경'으로 잘못 배움)
+
+2) 학습 + 전후 비교 평가
+  python telepix_finetune.py train ~/datasets/tpx_ft_v1/data.yaml --root ~/imagery_telepix --name ft_v1
+    → ~/models/telepix/ft_v1/weights/best.pt
+    → 검증 날짜 영상에 대해 기존 모델(rp_y11s)과 새 모델을 같은 정답으로 평가해 나란히 출력
+
+주의: 지금은 과일 한 곳만 판정했으므로 학습·검증이 같은 비행장이다(배경이 같아 성능이 실제보다 좋게 나옴).
+다른 비행장(예: 태탄·초도 인근) 영상으로 따로 확인해야 일반화 성능을 말할 수 있다.
+텔레픽스 영상으로 만든 타일·가중치는 MS-C931 밖으로 내보내지 않는다."""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import random
+import shutil
+import subprocess
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from telepix_detect import lonlat_to_px, read_geojson, stretch_params, CLS_ALIAS  # noqa: E402
+
+GSD = 0.5
+
+
+# ----------------------------------------------------------------- 판정 읽기
+def read_review(run: Path):
+    """review.xlsx → {영상ID: {"O": [(lat, lon, score)], "X": [...], "?": [...]}}, {영상ID: 놓친 수 or None}"""
+    from openpyxl import load_workbook
+    wb = load_workbook(run / "review" / "review.xlsx", data_only=True)
+    judged = defaultdict(lambda: {"O": [], "X": [], "?": []})
+    for r in wb["판정"].iter_rows(min_row=2, values_only=True):
+        if not r[0]:
+            continue
+        j = str(r[9] or "").strip().upper()
+        if j in ("O", "X", "?"):
+            judged[r[1]][j].append((float(r[7]), float(r[8]), float(r[5])))
+    miss = {}
+    for r in wb["누락"].iter_rows(min_row=2, values_only=True):
+        if r[0]:
+            v = str(r[4] if r[4] is not None else "").strip()
+            miss[r[0]] = int(float(v)) if v.replace(".", "", 1).isdigit() else None
+    return judged, miss
+
+
+def match_boxes(dets: list[dict], items: list[tuple]) -> list[tuple]:
+    """판정표 (위도, 경도, 점수) → detections.csv 의 같은 박스(px)."""
+    out = []
+    for lat, lon, sc in items:
+        best = min(dets, key=lambda d: (float(d["lat"]) - lat) ** 2 + (float(d["lon"]) - lon) ** 2
+                   + ((float(d["score"]) - sc) * 1e-4) ** 2, default=None)
+        if best is not None and abs(float(best["lat"]) - lat) < 2e-5 and abs(float(best["lon"]) - lon) < 2e-5:
+            out.append(tuple(float(best[k]) for k in ("x0", "y0", "x1", "y1")))
+    return out
+
+
+def gt_points(p: Path, ds):
+    feats = [f for f in read_geojson(p) if f.get("geometry") and f["geometry"]["type"] == "Point"]
+    feats = [f for f in feats if CLS_ALIAS.get(str((f.get("properties") or {}).get("cls") or "aircraft").strip()) == "aircraft"]
+    xy = [f["geometry"]["coordinates"][:2] for f in feats]
+    return lonlat_to_px(ds, [c[0] for c in xy], [c[1] for c in xy])
+
+
+# ----------------------------------------------------------------- 타일
+def labels_in(boxes, x0, y0, size, min_vis):
+    keep = []
+    for bx0, by0, bx1, by1 in boxes:
+        ix0, iy0, ix1, iy1 = max(bx0, x0), max(by0, y0), min(bx1, x0 + size), min(by1, y0 + size)
+        if ix1 <= ix0 or iy1 <= iy0:
+            continue
+        if (ix1 - ix0) * (iy1 - iy0) / max((bx1 - bx0) * (by1 - by0), 1e-6) >= min_vis:
+            keep.append((ix0 - x0, iy0 - y0, ix1 - x0, iy1 - y0))
+    return keep
+
+
+def touches(boxes, x0, y0, size):
+    return any(b[2] > x0 and b[0] < x0 + size and b[3] > y0 and b[1] < y0 + size for b in boxes)
+
+
+def cmd_build(a):
+    import rasterio
+    from PIL import Image
+    from rasterio.windows import Window
+    root, run, out = (p.expanduser().resolve() for p in (a.root, a.run_dir, a.out))
+    gt_dir = (a.gt or root / "_gt").expanduser().resolve()
+    if out.exists():
+        if not a.overwrite:
+            raise SystemExit(f"이미 있습니다: {out}  (--overwrite 로 덮어쓰기)")
+        shutil.rmtree(out)
+    for s in ("train", "val"):
+        (out / "images" / s).mkdir(parents=True)
+        (out / "labels" / s).mkdir(parents=True)
+    (out / "gt").mkdir()
+    rng = random.Random(a.seed)
+    inv = {r["id"]: r for r in csv.DictReader((root / "_inventory" / "inventory.csv").open(encoding="utf-8-sig"))}
+    dets = defaultdict(list)
+    for r in csv.DictReader((run / "detections.csv").open(encoding="utf-8-sig")):
+        dets[r["image_id"]].append(r)
+    judged, miss = read_review(run)
+    ids = sorted(set(judged) | {p.stem for p in gt_dir.glob("*.geojson") if p.stem in inv},
+                 key=lambda i: inv[i]["acquired"])
+    half_box = a.box_m / GSD / 2
+    T = a.tile
+    stats, used, skipped = defaultdict(lambda: defaultdict(int)), [], []
+    for iid in ids:
+        r_inv = inv[iid]
+        date = r_inv["acquired"][:10]
+        gt_p = gt_dir / f"{iid}.geojson"
+        if not gt_p.exists() and miss.get(iid) != 0:
+            skipped.append(f"{date} {iid}  (정답 불완전: _gt 파일 없음, 누락 시트 {miss.get(iid)})")
+            continue
+        split = "val" if date in a.val_dates else "train"
+        j = judged.get(iid, {"O": [], "X": [], "?": []})
+        pos = match_boxes(dets[iid], j["O"])
+        neg = match_boxes(dets[iid], j["X"])
+        unk = match_boxes(dets[iid], j["?"])
+        with rasterio.open(root / r_inv["tif"]) as ds:
+            if gt_p.exists():
+                for gx, gy in gt_points(gt_p, ds):
+                    if not any(b[0] - 4 <= gx <= b[2] + 4 and b[1] - 4 <= gy <= b[3] + 4 for b in pos):
+                        pos.append((gx - half_box, gy - half_box, gx + half_box, gy + half_box))
+            # 검증용 정답 점 (eval 에 사용)
+            if split == "val":
+                cx = [(b[0] + b[2]) / 2 for b in pos]
+                cy = [(b[1] + b[3]) / 2 for b in pos]
+                from rasterio.warp import transform
+                xs, ys = zip(*[ds.transform * (x, y) for x, y in zip(cx, cy)]) if pos else ((), ())
+                lons, lats = transform(ds.crs, "EPSG:4326", list(xs), list(ys)) if pos else ([], [])
+                (out / "gt" / f"{iid}.geojson").write_text(json.dumps({"type": "FeatureCollection", "features": [
+                    {"type": "Feature", "geometry": {"type": "Point", "coordinates": [lo, la]}, "properties": {"cls": "aircraft"}}
+                    for lo, la in zip(lons, lats)]}), encoding="utf-8")
+            bands, lo, hi = stretch_params(ds)
+            W, H = ds.width, ds.height
+            centers = []
+            for b in pos:
+                for _ in range(a.pos_tiles):
+                    centers.append(((b[0] + b[2]) / 2 + rng.uniform(-0.3, 0.3) * T, (b[1] + b[3]) / 2 + rng.uniform(-0.3, 0.3) * T))
+            for b in neg:
+                centers.append(((b[0] + b[2]) / 2 + rng.uniform(-0.15, 0.15) * T, (b[1] + b[3]) / 2 + rng.uniform(-0.15, 0.15) * T))
+            for _ in range(a.bg_per_image):
+                centers.append((rng.uniform(T / 2, max(W - T / 2, T / 2)), rng.uniform(T / 2, max(H - T / 2, T / 2))))
+            n_t = 0
+            for k, (cx, cy) in enumerate(centers):
+                x0 = int(min(max(cx - T / 2, 0), max(W - T, 0)))
+                y0 = int(min(max(cy - T / 2, 0), max(H - T, 0)))
+                if touches(unk, x0, y0, T):
+                    stats[split]["skip_?"] += 1
+                    continue
+                raw = ds.read(bands, window=Window(x0, y0, T, T), boundless=True, fill_value=0)
+                valid = raw.max(0) > 0                      # 영상 밖(0) 판단은 늘이기 전 원본으로
+                if valid.mean() < 0.5:
+                    continue
+                img = (((raw.astype("float32") - lo[:, None, None]) / (hi - lo)[:, None, None]).clip(0, 1) * 255
+                       ).astype("uint8").transpose(1, 2, 0)
+                img[~valid] = 0                              # 탐지(tiles)와 같은 처리
+                keep = labels_in(pos, x0, y0, T, a.min_vis)
+                name = f"tpx_{r_inv['site']}_{date}_{iid[-12:]}_{k:04d}"
+                Image.fromarray(img).save(out / "images" / split / f"{name}.png")
+                (out / "labels" / split / f"{name}.txt").write_text(
+                    "".join(f"0 {(b[0] + b[2]) / 2 / T:.6f} {(b[1] + b[3]) / 2 / T:.6f} {(b[2] - b[0]) / T:.6f} "
+                            f"{(b[3] - b[1]) / T:.6f}\n" for b in keep))
+                stats[split]["pos_tiles" if keep else "neg_tiles"] += 1
+                n_t += 1
+                if split == "train" and a.repeat > 1:          # 텔레픽스 타일 비중 높이기
+                    for rep in range(1, a.repeat):
+                        for sub, ext in (("images", ".png"), ("labels", ".txt")):
+                            (out / sub / split / f"{name}_r{rep}{ext}").symlink_to(out / sub / split / f"{name}{ext}")
+            stats[split]["aircraft"] += len(pos)
+            stats[split]["images"] += 1
+            used.append(f"{split:5} {date} {r_inv['site']} {iid}  항공기 {len(pos)} · 오탐 {len(neg)} · ? {len(unk)} → 타일 {n_t}")
+    if not stats["val"]["images"]:
+        print("주의: 검증 날짜 영상 중 정답이 완전한 것이 없습니다 (--val-dates, _gt 확인)")
+    if not stats["train"]["images"]:
+        raise SystemExit("학습에 쓸 영상이 없습니다. _gt/<영상ID>.geojson 을 만들거나 '누락' 시트에 0 을 적으세요.\n" + "\n".join(skipped))
+    # RarePlanes 섞기
+    n_rp = 0
+    rp = a.rp.expanduser().resolve() if a.rp else None
+    if rp and (rp / "images" / "train").exists() and a.rp_n:
+        imgs = sorted((rp / "images" / "train").glob("*.jpg"))
+        rng.shuffle(imgs)
+        for p in imgs[: a.rp_n]:
+            lab = rp / "labels" / "train" / f"{p.stem}.txt"
+            if lab.exists():
+                (out / "images" / "train" / f"rp_{p.name}").symlink_to(p)
+                (out / "labels" / "train" / f"rp_{p.stem}.txt").symlink_to(lab)
+                n_rp += 1
+    (out / "data.yaml").write_text(f"path: {out}\ntrain: images/train\nval: images/val\nnames:\n  0: aircraft\n", encoding="utf-8")
+    val_ids = [u.split()[3] for u in used if u.startswith("val")]
+    (out / "val_ids.txt").write_text("\n".join(val_ids), encoding="utf-8")
+    info = {"train": dict(stats["train"]), "val": dict(stats["val"]), "rareplanes_tiles": n_rp,
+            "repeat": a.repeat, "val_dates": a.val_dates, "box_m": a.box_m, "run": str(run)}
+    (out / "build.json").write_text(json.dumps(info, ensure_ascii=False, indent=1), encoding="utf-8")
+    print("\n".join(used))
+    if skipped:
+        print("\n제외(정답 불완전):\n  " + "\n  ".join(skipped))
+    print(f"\n학습: 영상 {stats['train']['images']} · 항공기 {stats['train']['aircraft']} · 양성 타일 {stats['train']['pos_tiles']}"
+          f" · 배경 {stats['train']['neg_tiles']} (×{a.repeat}) + RarePlanes {n_rp}")
+    print(f"검증: 영상 {stats['val']['images']} · 항공기 {stats['val']['aircraft']} · 양성 타일 {stats['val']['pos_tiles']}"
+          f" · 배경 {stats['val']['neg_tiles']}")
+    print(f"저장: {out}/data.yaml")
+
+
+# ----------------------------------------------------------------- 학습 + 비교
+def run_eval(root: Path, weights: Path, ids: list[str], gt: Path, name: str, tile: int) -> str:
+    det = HERE / "telepix_detect.py"
+    subprocess.run([sys.executable, str(det), "detect", str(root), "--model", "yolo", "--weights", str(weights),
+                    "--tile", str(tile), "--ids", *ids, "--run", name], check=True)
+    subprocess.run([sys.executable, str(det), "eval", str(root), str(root / "_detect" / name), "--gt", str(gt)],
+                   check=True, stdout=subprocess.DEVNULL)
+    return (root / "_detect" / name / "eval.txt").read_text(encoding="utf-8")
+
+
+def cmd_train(a):
+    from ultralytics import YOLO
+    data = a.data.expanduser().resolve()
+    m = YOLO(str(a.weights.expanduser()))
+    m.train(data=str(data), epochs=a.epochs, imgsz=a.imgsz, batch=a.batch, device=a.device, workers=a.workers,
+            project=str(a.project.expanduser()), name=a.name, patience=a.patience, seed=0, exist_ok=True,
+            lr0=a.lr0, warmup_epochs=1, freeze=a.freeze,
+            fliplr=0.5, flipud=0.5, degrees=90, scale=0.3, mosaic=1.0, close_mosaic=5,
+            hsv_h=0.015, hsv_s=0.5, hsv_v=0.4, plots=True)
+    best = Path(m.trainer.best)
+    print("\n최종 가중치:", best)
+    r = YOLO(best).val(data=str(data), imgsz=a.imgsz, device=a.device, plots=False)
+    print(f"텔레픽스 검증 타일  mAP50 {r.box.map50:.3f} · mAP50-95 {r.box.map:.3f} · 정밀도 {r.box.mp:.3f} · 재현율 {r.box.mr:.3f}")
+    if a.root:
+        root = a.root.expanduser().resolve()
+        ids = [i for i in (data.parent / "val_ids.txt").read_text(encoding="utf-8").split() if i]
+        if not ids:
+            print("검증 영상이 없어 전후 비교를 건너뜁니다")
+            return
+        gt = data.parent / "gt"
+        before = run_eval(root, a.weights.expanduser(), ids, gt, f"{a.name}_before", a.tile)
+        after = run_eval(root, best, ids, gt, f"{a.name}_after", a.tile)
+        txt = f"=== 기존 모델 ({a.weights}) ===\n{before}\n\n=== 추가 학습 모델 ({best}) ===\n{after}"
+        print("\n" + txt)
+        (Path(a.project).expanduser() / a.name / "compare.txt").write_text(txt, encoding="utf-8")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = ap.add_subparsers(required=True)
+    b = sp.add_parser("build", help="판정·정답 → YOLO 학습 데이터")
+    b.add_argument("root", type=Path)
+    b.add_argument("run_dir", type=Path, help="review/review.xlsx 가 있는 탐지 결과 폴더")
+    b.add_argument("out", type=Path)
+    b.add_argument("--val-dates", nargs="+", required=True, help="검증용 촬영일 (YYYY-MM-DD)")
+    b.add_argument("--gt", type=Path, help="정답 점 폴더 (기본 <root>/_gt)")
+    b.add_argument("--rp", type=Path, default=Path("~/datasets/rp_yolo_05m"), help="RarePlanes 0.5m 데이터 (rareplanes_prep.py build 결과)")
+    b.add_argument("--rp-n", type=int, default=1500, help="섞을 RarePlanes 타일 수 (0 이면 안 섞음)")
+    b.add_argument("--repeat", type=int, default=3, help="텔레픽스 학습 타일 반복 횟수")
+    b.add_argument("--tile", type=int, default=640)
+    b.add_argument("--pos-tiles", type=int, default=2, help="항공기 하나당 만드는 타일 수(위치를 흔들어서)")
+    b.add_argument("--bg-per-image", type=int, default=10, help="영상당 무작위 배경 타일 수")
+    b.add_argument("--box-m", type=float, default=15, help="정답 점을 박스로 바꿀 때 한 변(m). MiG-19 길이 12.5m")
+    b.add_argument("--min-vis", type=float, default=0.4)
+    b.add_argument("--seed", type=int, default=0)
+    b.add_argument("--overwrite", action="store_true")
+    b.set_defaults(func=cmd_build)
+    t = sp.add_parser("train", help="미세조정 + 전후 비교")
+    t.add_argument("data", type=Path)
+    t.add_argument("--weights", type=Path, default=Path("~/models/rareplanes/rp_y11s/weights/best.pt"))
+    t.add_argument("--root", type=Path, help="지정하면 검증 날짜 영상으로 기존·새 모델을 탐지·평가해 비교")
+    t.add_argument("--epochs", type=int, default=40)
+    t.add_argument("--imgsz", type=int, default=640)
+    t.add_argument("--batch", type=int, default=16)
+    t.add_argument("--lr0", type=float, default=0.002)
+    t.add_argument("--freeze", type=int, default=0, help="앞쪽 층 고정 개수 (데이터가 아주 적으면 10)")
+    t.add_argument("--patience", type=int, default=15)
+    t.add_argument("--device", default="0")
+    t.add_argument("--workers", type=int, default=8)
+    t.add_argument("--tile", type=int, default=640, help="비교 평가 때 탐지 타일")
+    t.add_argument("--project", type=Path, default=Path("~/models/telepix"))
+    t.add_argument("--name", default="ft_v1")
+    t.set_defaults(func=cmd_train)
+    a = ap.parse_args()
+    a.func(a)
+
+
+if __name__ == "__main__":
+    main()

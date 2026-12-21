@@ -9,6 +9,7 @@
 확인 (탐지 결과를 칩으로 모아 O/X 판정)
   python telepix_detect.py review ~/imagery_telepix ~/imagery_telepix/_detect/<run> --thr 0.2
   python telepix_detect.py tally  ~/imagery_telepix ~/imagery_telepix/_detect/<run>    # 판정 후 집계
+  → 판정 결과로 추가 학습: telepix_finetune.py
 
 평가 (분석관 정답 필요)
   python telepix_detect.py eval ~/imagery_telepix ~/imagery_telepix/_detect/<run>
@@ -586,8 +587,12 @@ def cmd_tally(a):
         rows.append({"image_id": iid, "site": site, "date": date, "detected": len(js), "O": o, "X": xx, "?": q,
                      "미판정": blank, "놓침": "" if m is None else m, "확인_항공기수": "" if m is None else o + m,
                      "정밀도": round(prec, 3), "재현율": round(rec, 3)})
-        for k, v in (("O", o), ("X", xx), ("miss", m or 0)):
+        for k, v in (("O", o), ("X", xx)):
             tot[k] += v
+        if m is not None:                                   # 재현율은 누락 수를 적은 영상만
+            tot["O_m"] += o
+            tot["miss"] += m
+            tot["n_m"] += 1
         lines.append(f"  {site} {date}: 탐지 {len(js):>3}  O {o:>3}  X {xx:>3}  ?{q}  놓침 {'-' if m is None else m:>3}"
                      f"  → 확인 항공기 {'-' if m is None else o + m:>3}  정밀도 {prec:.2f}  재현율 {rec:.2f}"
                      + (f"  (미판정 {blank})" if blank else ""))
@@ -598,7 +603,8 @@ def cmd_tally(a):
                 json.dumps({"type": "FeatureCollection", "features": feats}, ensure_ascii=False), encoding="utf-8")
     if tot["O"] + tot["X"]:
         lines.append(f"\n전체 정밀도 {tot['O'] / (tot['O'] + tot['X']):.3f}"
-                     + (f" · 재현율 {tot['O'] / (tot['O'] + tot['miss']):.3f}" if tot["O"] + tot["miss"] else ""))
+                     + (f" · 재현율 {tot['O_m'] / (tot['O_m'] + tot['miss']):.3f} (누락 기입 영상 {tot['n_m']}장)"
+                        if tot["O_m"] + tot["miss"] else " · 재현율 - ('누락' 시트에 놓친 수를 적어야 계산)"))
     sc = sorted(s for js in judged.values() for s, j in js if j in ("O", "X"))
     if sc:
         lines.append("점수 기준별 정밀도: " + "  ".join(
