@@ -171,34 +171,37 @@ def cmd_build(a):
                     for lo, la in zip(lons, lats)]}), encoding="utf-8")
             bands, lo, hi = stretch_params(ds)
             W, H = ds.width, ds.height
+            R = int(round(T / a.upscale))                  # 원본에서 잘라낼 범위(화소). 확대 입력이면 T 보다 작다
             centers = []
             for b in pos:
                 for _ in range(int(round(a.pos_tiles * (site_val(a.site_weight, site, 1) if split == "train" else 1)))):
-                    centers.append(((b[0] + b[2]) / 2 + rng.uniform(-0.3, 0.3) * T, (b[1] + b[3]) / 2 + rng.uniform(-0.3, 0.3) * T))
+                    centers.append(((b[0] + b[2]) / 2 + rng.uniform(-0.3, 0.3) * R, (b[1] + b[3]) / 2 + rng.uniform(-0.3, 0.3) * R))
             for b in neg:
-                centers.append(((b[0] + b[2]) / 2 + rng.uniform(-0.15, 0.15) * T, (b[1] + b[3]) / 2 + rng.uniform(-0.15, 0.15) * T))
+                centers.append(((b[0] + b[2]) / 2 + rng.uniform(-0.15, 0.15) * R, (b[1] + b[3]) / 2 + rng.uniform(-0.15, 0.15) * R))
             for _ in range(a.bg_per_image):
-                centers.append((rng.uniform(T / 2, max(W - T / 2, T / 2)), rng.uniform(T / 2, max(H - T / 2, T / 2))))
+                centers.append((rng.uniform(R / 2, max(W - R / 2, R / 2)), rng.uniform(R / 2, max(H - R / 2, R / 2))))
             n_t = 0
             for k, (cx, cy) in enumerate(centers):
-                x0 = int(min(max(cx - T / 2, 0), max(W - T, 0)))
-                y0 = int(min(max(cy - T / 2, 0), max(H - T, 0)))
-                if touches(unk, x0, y0, T):
+                x0 = int(min(max(cx - R / 2, 0), max(W - R, 0)))
+                y0 = int(min(max(cy - R / 2, 0), max(H - R, 0)))
+                if touches(unk, x0, y0, R):
                     stats[split]["skip_?"] += 1
                     continue
-                raw = ds.read(bands, window=Window(x0, y0, T, T), boundless=True, fill_value=0)
+                raw = ds.read(bands, window=Window(x0, y0, R, R), boundless=True, fill_value=0)
                 valid = raw.max(0) > 0                      # 영상 밖(0) 판단은 늘이기 전 원본으로
                 if valid.mean() < 0.5:
                     continue
                 img = (((raw.astype("float32") - lo[:, None, None]) / (hi - lo)[:, None, None]).clip(0, 1) * 255
                        ).astype("uint8").transpose(1, 2, 0)
                 img[~valid] = 0                              # 탐지(tiles)와 같은 처리
-                keep = labels_in(pos, x0, y0, T, a.min_vis)
+                if R != T:                                   # 확대 입력: 라벨은 비율 좌표라 그대로
+                    img = np.asarray(Image.fromarray(img).resize((T, T), Image.BICUBIC))
+                keep = labels_in(pos, x0, y0, R, a.min_vis)
                 name = f"tpx_{r_inv['site']}_{date}_{iid[-12:]}_{k:04d}"
                 Image.fromarray(img).save(out / "images" / split / f"{name}.png")
                 (out / "labels" / split / f"{name}.txt").write_text(
-                    "".join(f"0 {(b[0] + b[2]) / 2 / T:.6f} {(b[1] + b[3]) / 2 / T:.6f} {(b[2] - b[0]) / T:.6f} "
-                            f"{(b[3] - b[1]) / T:.6f}\n" for b in keep))
+                    "".join(f"0 {(b[0] + b[2]) / 2 / R:.6f} {(b[1] + b[3]) / 2 / R:.6f} {(b[2] - b[0]) / R:.6f} "
+                            f"{(b[3] - b[1]) / R:.6f}\n" for b in keep))
                 stats[split]["pos_tiles" if keep else "neg_tiles"] += 1
                 n_t += 1
                 if split == "train" and a.repeat > 1:          # 텔레픽스 타일 비중 높이기
@@ -229,7 +232,7 @@ def cmd_build(a):
     val_ids = [u.split()[3] for u in used if u.startswith("val")]
     (out / "val_ids.txt").write_text("\n".join(val_ids), encoding="utf-8")
     info = {"train": dict(stats["train"]), "val": dict(stats["val"]), "rareplanes_tiles": n_rp,
-            "repeat": a.repeat, "val_dates": a.val_dates, "box_m": a.box_m, "runs": [str(r) for r in runs]}
+            "repeat": a.repeat, "val_dates": a.val_dates, "box_m": a.box_m, "upscale": a.upscale, "runs": [str(r) for r in runs]}
     (out / "build.json").write_text(json.dumps(info, ensure_ascii=False, indent=1), encoding="utf-8")
     print("\n".join(used))
     if skipped:
@@ -242,10 +245,10 @@ def cmd_build(a):
 
 
 # ----------------------------------------------------------------- 학습 + 비교
-def run_eval(root: Path, weights: Path, ids: list[str], gt: Path, name: str, tile: int) -> str:
+def run_eval(root: Path, weights: Path, ids: list[str], gt: Path, name: str, tile: int, upscale: float = 1) -> str:
     det = HERE / "telepix_detect.py"
     subprocess.run([sys.executable, str(det), "detect", str(root), "--model", "yolo", "--weights", str(weights),
-                    "--tile", str(tile), "--ids", *ids, "--run", name], check=True)
+                    "--tile", str(tile), "--upscale", str(upscale), "--ids", *ids, "--run", name], check=True)
     subprocess.run([sys.executable, str(det), "eval", str(root), str(root / "_detect" / name), "--gt", str(gt)],
                    check=True, stdout=subprocess.DEVNULL)
     return (root / "_detect" / name / "eval.txt").read_text(encoding="utf-8")
@@ -274,7 +277,9 @@ def cmd_train(a):
             return
         gt = data.parent / "gt"
         before = run_eval(root, a.weights.expanduser(), ids, gt, f"{a.name}_before", a.tile)
-        after = run_eval(root, best, ids, gt, f"{a.name}_after", a.tile)
+        bj = data.parent / "build.json"
+        up = json.loads(bj.read_text(encoding="utf-8")).get("upscale", 1) if bj.exists() else 1
+        after = run_eval(root, best, ids, gt, f"{a.name}_after", a.tile, up)
         txt = f"=== 기존 모델 ({a.weights}) ===\n{before}\n\n=== 추가 학습 모델 ({best}) ===\n{after}"
         print("\n" + txt)
         (Path(a.project).expanduser() / a.name / "compare.txt").write_text(txt, encoding="utf-8")
@@ -297,6 +302,7 @@ def main():
     b.add_argument("--pos-tiles", type=int, default=2, help="항공기 하나당 만드는 타일 수(위치를 흔들어서)")
     b.add_argument("--bg-per-image", type=int, default=10, help="영상당 무작위 배경 타일 수")
     b.add_argument("--box-m", type=float, default=15, help="정답 점을 박스로 바꿀 때 한 변(m). MiG-19 길이 12.5m")
+    b.add_argument("--upscale", type=float, default=1, help="확대 입력 배수. 2 면 320화소 범위를 640으로 키워 학습 (탐지도 같은 값으로)")
     b.add_argument("--site-box-m", nargs="*", help="지역별 박스 크기, 예: taetan=19 (An-2 날개폭 18m)")
     b.add_argument("--site-weight", nargs="*", help="지역별 학습 타일 배수(항공기당 타일 수 × 배수), 예: taetan=3")
     b.add_argument("--min-vis", type=float, default=0.4)

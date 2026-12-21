@@ -232,6 +232,7 @@ def to_lonlat(ds, xs, ys):
 # ----------------------------------------------------------------- detect
 def cmd_detect(a):
     import rasterio
+    from PIL import Image
     root = a.root.expanduser().resolve()
     imgs = load_images(root, a.sites, a.ids, a.all_images)
     if not imgs:
@@ -253,17 +254,24 @@ def cmd_detect(a):
         with rasterio.open(im["tif_path"]) as ds:
             raw, batch, pos = [], [], []
             n_tile = 0
-            for c0, r0, rgb in tiles(ds, a.tile, a.overlap):
+            up = a.upscale
+            src = int(round(a.tile / up))                  # 원본에서 잘라낼 범위. 확대 입력이면 tile 보다 작다
+
+            def flush():
+                for (c, r), dd in zip(pos, det(batch, a.thr)):
+                    raw.extend((cl, s, [b[0] / up + c, b[1] / up + r, b[2] / up + c, b[3] / up + r]) for cl, s, b in dd)
+
+            for c0, r0, rgb in tiles(ds, src, int(round(a.overlap / up))):
+                if src != a.tile:
+                    rgb = np.asarray(Image.fromarray(rgb).resize((a.tile, a.tile), Image.BICUBIC))
                 batch.append(rgb)
                 pos.append((c0, r0))
                 n_tile += 1
                 if len(batch) == a.batch:
-                    for (c, r), dd in zip(pos, det(batch, a.thr)):
-                        raw += [(cl, s, [b[0] + c, b[1] + r, b[2] + c, b[3] + r]) for cl, s, b in dd]
+                    flush()
                     batch, pos = [], []
             if batch:
-                for (c, r), dd in zip(pos, det(batch, a.thr)):
-                    raw += [(cl, s, [b[0] + c, b[1] + r, b[2] + c, b[3] + r]) for cl, s, b in dd]
+                flush()
             kept = merge(raw, a.iou, min_px, max_px)
             if aoi_polys:                                   # 관심 시설 범위(비행장·항만) 안만 남김
                 px = [lonlat_to_px(ds, [q[0] for q in poly], [q[1] for q in poly]) for poly in aoi_polys]
@@ -663,6 +671,7 @@ def main():
     d.add_argument("--all-images", action="store_true", help="판독대상 N 영상도 포함")
     d.add_argument("--tile", type=int, default=480, help="타일 화소 (작을수록 확대 효과, 소형 표적에 유리)")
     d.add_argument("--overlap", type=int, default=96)
+    d.add_argument("--upscale", type=float, default=1, help="확대 입력 배수 (학습 때 build --upscale 과 같은 값)")
     d.add_argument("--batch", type=int, default=8)
     d.add_argument("--thr", type=float, default=0.05, help="저장할 최소 점수 (평가에서 구간별로 다시 자름)")
     d.add_argument("--report-thr", type=float, default=0.3, help="화면 요약에 쓸 점수")
