@@ -43,6 +43,21 @@ def parse_ts(v: str) -> datetime:
     return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
 
 
+REVIEW_MIN_TYPE = 3     # 어느 날도 이 수 미만인 기종(오탐 1대 등)의 0대 줄에는 영상 단위 확인 표시를 붙이지 않음
+Z_FLOOR_REL = 0.1       # 표시용 z 분모 하한 = 평시 수준의 10% (엔진의 판정에는 영향 없음)
+
+
+def adj_z(z, delta, baseline):
+    """표시·확인 표시용 z. 평시 수량이 거의 일정한 기지에서 표준편차가 0에 가까워 z가 수십으로 부푸는 것을 막음.
+    엔진의 z(= 증가 ÷ 평시 표준편차)에서 표준편차를 되살려 '평시의 10%'와 비교해 큰 값을 분모로 씀."""
+    if z is None or delta is None or not baseline:
+        return z
+    if z == 0 or delta == 0:
+        return 0.0
+    sd = delta / z
+    return round(delta / max(abs(sd), Z_FLOOR_REL * baseline), 2)
+
+
 def parse_kv(items, default):
     out = dict(default)
     for kv in items or []:
@@ -130,6 +145,13 @@ def add_row(rows, a, site, r, iid, eq, pts):
 
 
 def finish_targets(rows, a, root, equip):
+    # 영상 단위 표시(경사·밀집)는 그 지역에 실제로 있는 기종 줄에만 (어느 날도 3대 미만인 기종의 0대 줄은 표시 안 함)
+    top = defaultdict(int)
+    for r in rows:
+        top[(r["area_id"], r["equipment_type"])] = max(top[(r["area_id"], r["equipment_type"])], r["count"])
+    for r in rows:
+        if r["review"] and r["count"] == 0 and top[(r["area_id"], r["equipment_type"])] < REVIEW_MIN_TYPE:
+            r["review"] = ""
     name = a.name or a.source
     out = root / "_system" / name
     out.mkdir(parents=True, exist_ok=True)
@@ -144,9 +166,10 @@ def finish_targets(rows, a, root, equip):
     for r in rows:
         print(f"  {r['area_id']:11} {r['observed_at'][:10]}  {r['equipment_type']:13} {r['count']:>3}대  경사 {r['view_angle']:>4g}°  "
               f"({r['image_ref']})" + (f"  ⚠ 분석관 확인 필요: {r['review']}" if r["review"] else ""))
-    nrev = sum(1 for r in rows if r["review"])
+    imgs = {r["image_ref"] for r in rows}
+    nrev = {r["image_ref"] for r in rows if r["review"]}
     if nrev:
-        print(f"\n분석관 확인 필요 {nrev}/{len(rows)}건 — 이 시점의 자동 수량은 확인 후 입력하세요")
+        print(f"\n분석관 확인 필요 영상 {len(nrev)}/{len(imgs)}장 — 이 영상의 자동 수량은 확인 후 입력하세요")
     print(f"\n표적 기록 {len(rows)}건 → {out}/targets.json, targets.csv")
 
 
@@ -219,16 +242,17 @@ def cmd_assess(a):
                    "zscore": ch.get("zscore"), "imint_indicators": " ".join(fired), "grade": res.get("grade"),
                    "threat_score": res.get("threat_score"), "top_hypothesis": res.get("top_hypothesis"),
                    "probability": res.get("probability"), "image_ref": r["image_ref"], "review": r.get("review", "")}
+            row["z_adj"] = adj_z(row["zscore"], row["delta"], row["baseline"])
             if is_auto:                               # 증감이 큰 시점: 징후 판단에 직접 쓰이므로 확인 우선
                 why = [row["review"]] if row["review"] else []
-                zz, bb, dd = row["zscore"], row["baseline"], row["delta"]
+                zz, bb, dd = row["z_adj"], row["baseline"], row["delta"]
                 if zz is not None and abs(zz) >= a.review_z:
                     why.append(f"증감 z {zz:+.1f}")
                 elif zz is None and bb and dd is not None and row["baseline_obs"] and abs(dd) / bb >= a.review_rel:
                     why.append(f"증감 {dd / bb:+.0%}")
                 row["review"] = " · ".join(why)
             out.append(row)
-            z = "-" if row["zscore"] is None else f"{row['zscore']:.1f}"
+            z = "-" if row["z_adj"] is None else f"{row['z_adj']:.1f}"
             b = "-" if row["baseline"] is None or not row["baseline_obs"] else f"{row['baseline']:g}"
             dl = "-" if row["delta"] is None or not row["baseline_obs"] else f"{row['delta']:+g}"
             ts = row["threat_score"]
@@ -242,9 +266,14 @@ def cmd_assess(a):
         w = csv.DictWriter(f, fieldnames=list(out[0]) if out else ["area_id"])
         w.writeheader()
         w.writerows(out)
-    nrev = [r for r in out if r.get("review")]
-    if nrev:
-        print(f"\n분석관 확인 필요 {len(nrev)}/{len(out)}건: " + ", ".join(f"{r['area_id']} {r['date']} {r['equipment']}" for r in nrev))
+    flagged = defaultdict(list)                       # 영상 단위로 묶어 한 번만
+    for r in out:
+        if r.get("review"):
+            flagged[(r["area_id"], r["date"])].append(r["equipment"])
+    if flagged:
+        n_img = len({(r["area_id"], r["date"]) for r in out})
+        print(f"\n분석관 확인 필요 영상 {len(flagged)}/{n_img}장: "
+              + ", ".join(f"{k[0]} {k[1]}({'·'.join(v)})" for k, v in flagged.items()))
     print(f"\n저장: {d}/timeline.txt, timeline.csv")
 
 
