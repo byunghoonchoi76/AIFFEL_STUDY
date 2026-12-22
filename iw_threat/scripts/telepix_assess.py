@@ -55,14 +55,19 @@ def cmd_targets(a):
     root = a.root.expanduser().resolve()
     inv = {r["id"]: r for r in csv.DictReader((root / "_inventory" / "inventory.csv").open(encoding="utf-8-sig"))}
     equip = parse_kv(a.site_equip, DEFAULT_EQUIP)
-    obs = defaultdict(list)                              # 영상ID → [(lon, lat)]
+    obs = defaultdict(list)                              # 영상ID → [(lon, lat, 기종 또는 None)]
+    TYPES = ("fighter", "aircraft_an2", "transport_aircraft", "bomber")
+
+    def typ(c):                                          # --by-type 일 때만 점별 기종 사용 (없으면 지역 장비)
+        return c if a.by_type and c in TYPES else None
     if a.source == "confirmed":
         gt = (a.gt or root / "_gt").expanduser().resolve()
         for p in sorted(gt.glob("*.geojson")):
             if p.stem not in inv:
                 continue
             g = json.loads(p.read_text(encoding="utf-8"))
-            obs[p.stem] = [tuple(f["geometry"]["coordinates"][:2]) for f in g.get("features", [])
+            obs[p.stem] = [(*f["geometry"]["coordinates"][:2], typ(str((f.get("properties") or {}).get("cls") or "aircraft")))
+                           for f in g.get("features", [])
                            if f.get("geometry", {}).get("type") == "Point"
                            and str((f.get("properties") or {}).get("cls") or "aircraft") in ("aircraft", "fighter", "aircraft_an2", "unknown",
                                                                                                "transport_aircraft", "bomber")]
@@ -79,7 +84,7 @@ def cmd_targets(a):
         for r in csv.DictReader((run / "detections.csv").open(encoding="utf-8-sig")):
             thr = site_thr.get(inv.get(r["image_id"], {}).get("site"), a.thr)
             if r["cls"] == "aircraft" and float(r["score"]) >= thr:
-                obs[r["image_id"]].append((float(r["lon"]), float(r["lat"])))
+                obs[r["image_id"]].append((float(r["lon"]), float(r["lat"]), typ(r.get("type") or "")))
             else:
                 obs.setdefault(r["image_id"], [])
     # 같은 지역·같은 날 여러 장(분할 영상)은 수량이 가장 많은 한 장만
@@ -89,12 +94,25 @@ def cmd_targets(a):
         key = (r["site"], r["acquired"][:10])
         if key not in best or len(pts) > len(obs[best[key]]):
             best[key] = iid
+    site_types = defaultdict(set)                        # 지역에서 한 번이라도 나온 기종 → 안 보인 날은 0대로 기록
+    for (site, date), iid in best.items():
+        for p_ in obs[iid]:
+            site_types[site].add(p_[2] or equip.get(site, "fighter"))
     rows = []
     for (site, date), iid in sorted(best.items()):
         if a.sites and site not in a.sites:
             continue
-        pts = obs[iid]
         r = inv[iid]
+        groups = {t: [p_ for p_ in obs[iid] if (p_[2] or equip.get(site, "fighter")) == t]
+                  for t in sorted(site_types[site] or {equip.get(site, "fighter")})}
+        for eq, pts in groups.items():
+            add_row(rows, a, site, r, iid, eq, pts)
+    finish_targets(rows, a, root, equip)
+
+
+def add_row(rows, a, site, r, iid, eq, pts):
+    """지역·촬영일·기종 하나의 표적 기록."""
+    if True:
         lon = sum(p[0] for p in pts) / len(pts) if pts else float(r.get("center_lon") or 0) or None
         lat = sum(p[1] for p in pts) / len(pts) if pts else float(r.get("center_lat") or 0) or None
         va = float(r.get("view_angle") or 0)
@@ -105,10 +123,13 @@ def cmd_targets(a):
             if site in (a.review_sites or []):
                 why.append("밀집 주기")
         rows.append({"area_id": f"TPX-{site}", "observed_at": parse_ts(r["acquired"]).isoformat(),
-                     "equipment_type": equip.get(site, "fighter"), "count": len(pts),
+                     "equipment_type": eq, "count": len(pts),
                      "lon": round(lon, 6) if lon else None, "lat": round(lat, 6) if lat else None,
                      "image_ref": f"telepix:{iid}", "sar_verified": None,
                      "view_angle": va, "review": " · ".join(why)})
+
+
+def finish_targets(rows, a, root, equip):
     name = a.name or a.source
     out = root / "_system" / name
     out.mkdir(parents=True, exist_ok=True)
@@ -118,7 +139,7 @@ def cmd_targets(a):
         w.writeheader()
         w.writerows(rows)
     (out / "meta.json").write_text(json.dumps({"source": a.source, "run": str(a.run or ""), "thr": a.thr, "site_thr": parse_kv(a.site_thr, {}),
-                                               "review_angle": a.review_angle, "review_sites": a.review_sites or [],
+                                               "review_angle": a.review_angle, "review_sites": a.review_sites or [], "by_type": a.by_type,
                                                "site_equip": equip}, ensure_ascii=False, indent=1), encoding="utf-8")
     for r in rows:
         print(f"  {r['area_id']:11} {r['observed_at'][:10]}  {r['equipment_type']:13} {r['count']:>3}대  경사 {r['view_angle']:>4g}°  "
@@ -175,14 +196,14 @@ def cmd_assess(a):
         http("DELETE", f"{api}/targets?area_id={area}")
         http("POST", f"{api}/targets", [{k: v for k, v in r.items() if k not in LOCAL_KEYS} for r in rs])
         lines.append(f"\n[{area}] 표적 {len(rs)}건 입력 · 변화 창 최근 {a.window_days}일 / 평시 {a.baseline_days}일")
-        lines.append("  촬영일       수량  평시  증가   z    발동 징후                      → 위협 등급(점수)  최상위 가설")
-        seen = []
+        lines.append("  촬영일      장비          수량  평시  증가   z    발동 징후                      → 위협 등급(점수)  최상위 가설")
+        seen = defaultdict(list)                          # 기종별 이전 관측
         for r in sorted(rs, key=lambda x: x["observed_at"]):
             t = parse_ts(r["observed_at"])
-            prior = [p for p in seen if t - timedelta(days=a.window_days + a.baseline_days) < p <= t - timedelta(days=a.window_days)]
-            seen.append(t)
+            prior = [p for p in seen[r["equipment_type"]] if t - timedelta(days=a.window_days + a.baseline_days) < p <= t - timedelta(days=a.window_days)]
+            seen[r["equipment_type"]].append(t)
             if len(prior) < a.min_baseline:           # 평시 기준선이 없으면 '첫 관측 = 증가'로 오판하므로 평가 생략
-                lines.append(f"  {r['observed_at'][:10]}  {r['count']:>4}   기준선 수집 (이전 관측 {len(prior)}회 < {a.min_baseline}) — 평가 생략" + (f"  ⚠ 확인 필요({r['review']})" if r.get("review") else ""))
+                lines.append(f"  {r['observed_at'][:10]}  {r['equipment_type'][:12]:12}  {r['count']:>4}   기준선 수집 (이전 관측 {len(prior)}회 < {a.min_baseline}) — 평가 생략" + (f"  ⚠ 확인 필요({r['review']})" if r.get("review") else ""))
                 out.append({"area_id": area, "date": r["observed_at"][:10], "equipment": r["equipment_type"], "count": r["count"],
                             "baseline": None, "baseline_obs": len(prior), "delta": None, "zscore": None, "imint_indicators": "",
                             "grade": "기준선 수집", "threat_score": None, "top_hypothesis": None, "probability": None,
@@ -211,7 +232,7 @@ def cmd_assess(a):
             b = "-" if row["baseline"] is None or not row["baseline_obs"] else f"{row['baseline']:g}"
             dl = "-" if row["delta"] is None or not row["baseline_obs"] else f"{row['delta']:+g}"
             ts = row["threat_score"]
-            lines.append(f"  {row['date']}  {row['count']:>4}  {b:>4}  {dl:>4}  {z:>4}   {(row['imint_indicators'] or '-'):<30} "
+            lines.append(f"  {row['date']}  {row['equipment'][:12]:12}  {row['count']:>4}  {b:>4}  {dl:>4}  {z:>4}   {(row['imint_indicators'] or '-'):<30} "
                          f"→ {row['grade']} ({ts if ts is None else round(ts, 2)})  {row['top_hypothesis']} {row['probability'] and round(row['probability'], 2)}"
                          + (f"  ⚠ 확인 필요({row['review']})" if row["review"] else ""))
     txt = "\n".join(lines)
@@ -223,7 +244,7 @@ def cmd_assess(a):
         w.writerows(out)
     nrev = [r for r in out if r.get("review")]
     if nrev:
-        print(f"\n분석관 확인 필요 {len(nrev)}/{len(out)}건: " + ", ".join(f"{r['area_id']} {r['date']}" for r in nrev))
+        print(f"\n분석관 확인 필요 {len(nrev)}/{len(out)}건: " + ", ".join(f"{r['area_id']} {r['date']} {r['equipment']}" for r in nrev))
     print(f"\n저장: {d}/timeline.txt, timeline.csv")
 
 
@@ -243,6 +264,8 @@ def main():
     t.add_argument("--name", help="출력 폴더 이름 (기본: confirmed / auto)")
     t.add_argument("--review-angle", type=float, default=25,
                    help="자동 탐지일 때 이 경사각(°) 이상 영상은 '분석관 확인 필요' 표시 (경사가 크면 소형기 과소 계수)")
+    t.add_argument("--by-type", action="store_true",
+                   help="점별 기종(정답 cls / 탐지 type 열)으로 표적을 기종별로 나눔. 기종 없는 점은 --site-equip")
     t.add_argument("--review-sites", nargs="*", help="자동 수량을 항상 확인할 지역, 예: taetan (밀집 주기 기지)")
     t.set_defaults(func=cmd_targets)
     s = sp.add_parser("assess", help="API 에 넣고 날짜별 평가")
