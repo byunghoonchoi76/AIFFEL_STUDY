@@ -263,7 +263,8 @@ def cmd_assess(a):
     print(txt)
     (d / "timeline.txt").write_text(txt, encoding="utf-8")
     with (d / "timeline.csv").open("w", encoding="utf-8-sig", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=list(out[0]) if out else ["area_id"])
+        keys = list(dict.fromkeys(k for r in out for k in r)) or ["area_id"]   # 기준선 수집 줄에는 없는 열(z_adj 등) 포함
+        w = csv.DictWriter(f, fieldnames=keys, restval="")
         w.writeheader()
         w.writerows(out)
     flagged = defaultdict(list)                       # 영상 단위로 묶어 한 번만
