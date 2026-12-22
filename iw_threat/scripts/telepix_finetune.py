@@ -87,6 +87,14 @@ def gt_points_typed(p: Path, ds, default_type: str):
     return [(x, y, t) for (x, y), (_, t) in zip(xy, out)]
 
 
+def gt_points_raw(p: Path, ds):
+    """정답 점 + 원래 표시(cls 그대로, 헬기 포함)."""
+    feats = [f for f in read_geojson(p) if f.get("geometry") and f["geometry"]["type"] == "Point"]
+    cls = [str((f.get("properties") or {}).get("cls") or "aircraft").strip() for f in feats]
+    xy = lonlat_to_px(ds, [f["geometry"]["coordinates"][0] for f in feats], [f["geometry"]["coordinates"][1] for f in feats])
+    return [(x, y, c) for (x, y), c in zip(xy, cls)]
+
+
 def gt_points(p: Path, ds):
     feats = [f for f in read_geojson(p) if f.get("geometry") and f["geometry"]["type"] == "Point"]
     feats = [f for f in feats if CLS_ALIAS.get(str((f.get("properties") or {}).get("cls") or "aircraft").strip()) == "aircraft"]
@@ -162,6 +170,9 @@ def cmd_build(a):
     T = a.tile
     site_default = dict(kv.split("=") for kv in (a.site_default or []))
     type_box = {k: float(v) for k, v in (kv.split("=") for kv in (a.type_box_m or []))}
+    type_weight = {k: float(v) for k, v in (kv.split("=") for kv in (a.type_weight or []))}
+    if a.gt_typed and a.types:
+        raise SystemExit("--gt-typed 는 단일 클래스용입니다 (--types 와 함께 쓰지 않음)")
     type_n = defaultdict(lambda: defaultdict(int))
     if a.types and a.rp_n:
         print("기종 모드: RarePlanes 는 기종 라벨이 없어 섞지 않습니다 (--rp-n 0)")
@@ -178,6 +189,7 @@ def cmd_build(a):
         split = "val" if any(v in (date, site, f"{site}:{date}") for v in a.val_dates) else "train"
         j = boxes.get(iid, {"O": [], "X": [], "?": []})
         pos, neg, unk = (list(dict.fromkeys(tuple(round(v) for v in b) for b in j[k])) for k in ("O", "X", "?"))
+        pos_w = []
         with rasterio.open(root / r_inv["tif"]) as ds:
             n_auto = 0
             if a.types:                                     # 기종 모드: 정답 점의 기종으로만 라벨 (판정표 O 박스는 기종이 없어 안 씀)
@@ -196,6 +208,27 @@ def cmd_build(a):
                         unk.append((gx - hb, gy - hb, gx + hb, gy + hb))
                         type_n[split]["(제외) " + t] += 1
                 gpts = [(x, y) for x, y, _ in tp]
+                if split == "train":
+                    m = a.auto_neg_margin
+                    for b in auto.get(iid, []):
+                        if not any(b[0] - m <= gx <= b[2] + m and b[1] - m <= gy <= b[3] + m for gx, gy in gpts) \
+                                and not any(abs(b[0] - c[0]) < 2 and abs(b[1] - c[1]) < 2 for c in neg):
+                            neg.append(tuple(round(v) for v in b))
+                            n_auto += 1
+            elif gt_p.exists() and a.gt_typed:              # v7: 기종 확인된 정답만으로 단일 클래스 라벨
+                pos, pos_w = [], []
+                for gx, gy, c in gt_points_raw(gt_p, ds):
+                    if CLS_ALIAS.get(c) == "aircraft":
+                        t = site_default.get(site, "unknown") if c in ("aircraft", "항공기") else c
+                        hb = type_box.get(t, site_val(a.site_box_m, site, a.box_m)) / GSD / 2
+                        pos.append((gx - hb, gy - hb, gx + hb, gy + hb, 0))
+                        pos_w.append(type_weight.get(t, 1.0))
+                        type_n[split][t] += 1
+                    elif c == "helicopter" and a.heli_neg and split == "train":   # 헬기 = 항공기 아님 (오답 예시)
+                        hb = a.heli_box_m / GSD / 2
+                        neg.append((round(gx - hb), round(gy - hb), round(gx + hb), round(gy + hb)))
+                        type_n[split]["(오답) helicopter"] += 1
+                gpts = [((b[0] + b[2]) / 2, (b[1] + b[3]) / 2) for b in pos]
                 if split == "train":
                     m = a.auto_neg_margin
                     for b in auto.get(iid, []):
@@ -232,8 +265,9 @@ def cmd_build(a):
             W, H = ds.width, ds.height
             R = int(round(T / a.upscale))                  # 원본에서 잘라낼 범위(화소). 확대 입력이면 T 보다 작다
             centers = []
-            for b in pos:
-                for _ in range(int(round(a.pos_tiles * (site_val(a.site_weight, site, 1) if split == "train" else 1)))):
+            for i_b, b in enumerate(pos):
+                w_b = (pos_w[i_b] if pos_w and split == "train" else 1)
+                for _ in range(int(round(a.pos_tiles * w_b * (site_val(a.site_weight, site, 1) if split == "train" else 1)))):
                     centers.append(((b[0] + b[2]) / 2 + rng.uniform(-0.3, 0.3) * R, (b[1] + b[3]) / 2 + rng.uniform(-0.3, 0.3) * R))
             for b in neg:
                 centers.append(((b[0] + b[2]) / 2 + rng.uniform(-0.15, 0.15) * R, (b[1] + b[3]) / 2 + rng.uniform(-0.15, 0.15) * R))
@@ -294,7 +328,7 @@ def cmd_build(a):
     (out / "val_ids.txt").write_text("\n".join(val_ids), encoding="utf-8")
     info = {"train": dict(stats["train"]), "val": dict(stats["val"]), "rareplanes_tiles": n_rp,
             "repeat": a.repeat, "val_dates": a.val_dates, "box_m": a.box_m, "upscale": a.upscale, "runs": [str(r) for r in runs],
-            "types": a.types or [], "type_box_m": type_box, "type_counts": {k: dict(v) for k, v in type_n.items()}}
+            "types": a.types or [], "type_box_m": type_box, "gt_typed": a.gt_typed, "type_weight": type_weight if a.gt_typed else {}, "type_counts": {k: dict(v) for k, v in type_n.items()}}
     (out / "build.json").write_text(json.dumps(info, ensure_ascii=False, indent=1), encoding="utf-8")
     print("\n".join(used))
     if skipped:
@@ -303,10 +337,10 @@ def cmd_build(a):
           f" · 배경 {stats['train']['neg_tiles']} (×{a.repeat}) + RarePlanes {n_rp}")
     print(f"검증: 영상 {stats['val']['images']} · 항공기 {stats['val']['aircraft']} · 양성 타일 {stats['val']['pos_tiles']}"
           f" · 배경 {stats['val']['neg_tiles']}")
-    if a.types:
+    if a.types or a.gt_typed:
         for sp_ in ("train", "val"):
             print(f"기종 {sp_}: " + ", ".join(f"{k} {v}" for k, v in sorted(type_n[sp_].items())))
-        few = [t for t in a.types if type_n["train"][t] < 30]
+        few = [t for t in (a.types or []) if type_n["train"][t] < 30]
         if few:
             print(f"주의: 학습 항공기 30대 미만 기종 {few} — 기종 분류 신뢰도 낮음")
     print(f"저장: {out}/data.yaml")
@@ -382,6 +416,12 @@ def main():
                    help="기종별 박스 한 변(m). 전투기 길이 12~15m, An-2 날개폭 18m")
     b.add_argument("--site-default", nargs="*", default=["gwail=fighter", "taetan=aircraft_an2"],
                    help="기종 없는 정답 점의 지역 기본 기종")
+    b.add_argument("--gt-typed", action="store_true",
+                   help="v7: 단일 클래스이되 판정표 박스 대신 기종 확인된 정답 점만 사용 (기종별 박스 크기, 헬기는 오답 예시)")
+    b.add_argument("--type-weight", nargs="*", default=["aircraft_an2=3"],
+                   help="--gt-typed: 기종별 학습 타일 배수 (An-2 놓침 보강)")
+    b.add_argument("--no-heli-neg", dest="heli_neg", action="store_false", help="--gt-typed: 헬기를 오답 예시로 쓰지 않음")
+    b.add_argument("--heli-box-m", type=float, default=16, help="헬기 오답 박스 한 변(m)")
     b.add_argument("--seed", type=int, default=0)
     b.add_argument("--overwrite", action="store_true")
     b.set_defaults(func=cmd_build)
