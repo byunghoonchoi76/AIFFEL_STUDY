@@ -155,9 +155,21 @@ with st.sidebar:
         st.session_state.setdefault("as_of_txt", datetime.now().astimezone().replace(microsecond=0).isoformat())
         as_of = st.text_input("기준 일시", key="as_of_txt", help="예: 2023-07-31T23:59:59+00:00 — 이 시각까지의 표적으로 평가")
         explain = st.checkbox("해설 생성(LLM)", True)
+        # 위성영상처럼 촬영 간격이 수개월~수년이면 기본 기간(최근 7일·평시 30일)에 평시 관측이 들어오지 않음
+        sparse = area.upper().startswith("TPX-")
+        with st.expander("관측 기간", expanded=sparse):
+            win = st.number_input("최근 변화 창(일)", 0, 3650, 30 if sparse else 0, key=f"win_{sparse}",
+                                  help="0 = 시스템 기본값. 촬영 간격이 긴 위성영상은 30")
+            base = st.number_input("평시 기준 기간(일)", 0, 36500, 3650 if sparse else 0, key=f"base_{sparse}",
+                                   help="0 = 시스템 기본값. 촬영 간격이 긴 위성영상은 3650(10년)")
         if st.button("평가 실행", type="primary", use_container_width=True):
             with st.spinner("분석 중… (표적 변화 → 징후 매칭 → 위협도 → 해설 → 태세 판단 조건)"):
-                a = httpx.post(f"{API}/assess", json={"area_id": area, "as_of": as_of, "explain": explain}, timeout=900).json()
+                body = {"area_id": area, "as_of": as_of, "explain": explain}
+                if win:
+                    body["window_days"] = int(win)
+                if base:
+                    body["baseline_days"] = int(base)
+                a = httpx.post(f"{API}/assess", json=body, timeout=900).json()
                 d = {"assess": a, "history": [], "points": [], "garrisons": []}
                 try:
                     d["history"] = api_get("/assessments/history", area_id=area, as_of=as_of)
