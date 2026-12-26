@@ -151,7 +151,9 @@ with st.sidebar:
         pass
     elif mode == "실시간 평가(API)":
         area = st.text_input("지역 ID", "AREA-01")
-        as_of = st.text_input("기준 일시", datetime.now().astimezone().replace(microsecond=0).isoformat())
+        # 기본값을 매 실행마다 현재 시각으로 넣으면 입력값이 Enter 때마다 초기화되므로 최초 1회만 채움
+        st.session_state.setdefault("as_of_txt", datetime.now().astimezone().replace(microsecond=0).isoformat())
+        as_of = st.text_input("기준 일시", key="as_of_txt", help="예: 2023-07-31T23:59:59+00:00 — 이 시각까지의 표적으로 평가")
         explain = st.checkbox("해설 생성(LLM)", True)
         if st.button("평가 실행", type="primary", use_container_width=True):
             with st.spinner("분석 중… (표적 변화 → 징후 매칭 → 위협도 → 해설 → 태세 판단 조건)"):
@@ -497,7 +499,8 @@ def _input_tab():
         source_type = t3.selectbox("출처 유형", ["OSINT", "HUMINT", "SIGINT", "DOCTRINE", "IMINT"])
         rel, cred = t4.selectbox("신뢰도", list("ABCDEF"), index=2), t5.selectbox("신빙성", [1, 2, 3, 4, 5, 6], index=2)
         area_doc = st.text_input("지역 ID (교리는 공란)", key="area_doc")
-        reported = st.text_input("보고 일시", datetime.now().astimezone().replace(microsecond=0).isoformat())
+        st.session_state.setdefault("reported_txt", datetime.now().astimezone().replace(microsecond=0).isoformat())
+        reported = st.text_input("보고 일시", key="reported_txt")
         if f and title and source_name and st.button("수집"):
             form = {"title": title, "source_name": source_name, "source_type": source_type, "reliability": rel,
                     "credibility": cred, "reported_at": reported}
