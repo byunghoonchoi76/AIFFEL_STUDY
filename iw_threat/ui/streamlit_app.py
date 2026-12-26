@@ -357,6 +357,12 @@ with tabs[1]:
 
 # ───────────────────────── 3. 상황·변화 ─────────────────────────
 with tabs[2]:
+    if mode == "실시간 평가(API)":
+        try:
+            from ui.imagery_view import imagery_panel
+            imagery_panel(area, as_of)
+        except Exception as e:  # noqa: BLE001  영상 자료가 없거나 깨져도 나머지 화면은 표시
+            st.caption(f"위성영상 판독 근거를 불러오지 못했습니다 ({e})")
     if data.get("points") or data.get("garrisons"):
         st.markdown("<div class='sec'>상황도 — 표적·주둔지·부대 식별</div>", unsafe_allow_html=True)
         units = data.get("units") or [{"name": g["name"], "echelon": g.get("echelon"), "parent_key": g.get("parent_key"),

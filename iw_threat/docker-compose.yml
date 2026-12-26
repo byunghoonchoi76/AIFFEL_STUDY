@@ -111,6 +111,10 @@ services:
       dockerfile: docker/api/Dockerfile
     environment:
       API_URL: http://api:8080
+      IMAGERY_UI_DIR: /app/imagery_ui
+    volumes:
+      # 위성영상 판독 화면 자료 (tools/imagery/telepix_uiprep.py 결과). 장비 내부 경로만, 읽기 전용
+      - ${IMAGERY_UI_DIR:-./data/imagery_ui}:/app/imagery_ui:ro
     depends_on:
       - api
     ports:
