@@ -61,6 +61,15 @@ padding:2px 8px;border-radius:4px;font-size:13px;font-weight:600}}
 border-radius:50%;border:2px solid #fff;margin-right:4px;vertical-align:-1px}} label{{cursor:pointer}}
 .lb{{background:#000b;border:0;box-shadow:none;color:#fff;font:600 11px/1.15 sans-serif;padding:1px 4px;border-radius:3px;white-space:nowrap}}
 .lb:before{{display:none}} .lb small{{font-weight:400;color:#ddd}} .nolb .lb{{display:none}}
+.main{{display:flex;gap:6px}} .wrap{{flex:1;min-width:0}} .side{{width:290px;height:{height - 40}px;display:flex;flex-direction:column;
+border:1px solid #e5e7eb;border-radius:6px;font-size:12px}} .side h4{{margin:0;padding:6px 8px;font-size:13px;border-bottom:1px solid #eee}}
+.side .opt{{padding:4px 8px;border-bottom:1px solid #eee;color:#555}} .side select{{font-size:12px}}
+.tabs{{display:flex;border-bottom:1px solid #eee}} .tabs button{{flex:1;border:0;background:#f8fafc;padding:5px;font-size:12px;cursor:pointer}}
+.tabs button.on{{background:#fff;font-weight:700;border-bottom:2px solid #ef4444}}
+#list{{overflow:auto;flex:1}} .it{{padding:5px 8px;border-bottom:1px solid #f1f5f9;cursor:pointer;display:flex;gap:6px;align-items:flex-start}}
+.it:hover{{background:#fef3c7}} .it .n{{color:#999;width:20px}} .tag{{display:inline-block;padding:0 5px;border-radius:3px;margin:1px 3px 0 0;
+font-size:11px;color:#fff}} .t1{{background:#f59e0b}} .t2{{background:#64748b}} .t3{{background:#dc2626}} .t4{{background:#16a34a}}
+.sum{{padding:5px 8px;color:#555;border-top:1px solid #eee}}
 </style><script>{js}</script></head><body>
 <div class="bar"><label><input type="checkbox" id="cDet" checked> 자동 탐지</label>
 <span><span class="dot" style="background:{TYPE_COLOR['fighter']}"></span>전투기</span>
@@ -69,23 +78,28 @@ border-radius:50%;border:2px solid #fff;margin-right:4px;vertical-align:-1px}} l
 <label><input type="checkbox" id="cGt"> 분석관 확인(＋)</label>
 <label><input type="checkbox" id="cSync" checked> 두 화면 같이 움직이기</label>
 <span style="color:#777">표기 = 기종 분류 확률 / 탐지(항공기일) 확률 · 확대하면 표시</span></div>
-<div class="wrap">{''.join(f'<div class="pane"><div class="ttl" id="t{i}"></div><div class="map" id="m{i}"></div></div>' for i in range(n))}</div>
+<div class="main"><div class="wrap" style="display:flex;gap:6px">{''.join(f'<div class="pane"><div class="ttl" id="t{i}"></div><div class="map" id="m{i}"></div></div>' for i in range(n))}</div>
+<div class="side"><h4>확인 대상 목록</h4>
+<div class="opt">기종 확률 &lt; <select id="sT"><option>0.7</option><option selected>0.8</option><option>0.9</option></select>
+ · 탐지 확률 &lt; <select id="sD"><option>0.5</option><option selected>0.6</option><option>0.7</option></select></div>
+<div class="tabs" id="tabs"></div><div id="list"></div><div class="sum" id="sum"></div></div></div>
 <script>
 const IM={json.dumps(imgs, ensure_ascii=False)}, KO={json.dumps(TYPE_KO, ensure_ascii=False)}, COL={json.dumps(TYPE_COLOR)};
-const maps=[], det=[], gt=[];
+const maps=[], det=[], gt=[], circ=[];
 IM.forEach((m,i)=>{{
   document.getElementById('t'+i).textContent=m.title;
   const map=L.map('m'+i,{{crs:L.CRS.Simple,minZoom:-3,maxZoom:5,zoomSnap:0.25,attributionControl:false}});
   const b=[[-m.h,0],[0,m.w]]; L.imageOverlay(m.src,b).addTo(map); map.fitBounds(b);
   const r=Math.max(2.5, 9/m.m_per_unit/2);          // 약 9m 반경 원 (그림 단위)
   const pct=v=>v==null?'-':Math.round(v*100)+'%';
+  circ.push([]);
   const dg=L.layerGroup(m.dets.map(p=>{{
       const c=L.circle([-p.y,p.x],{{radius:r,color:COL[p.type]||'#eab308',weight:2,fill:false}});
       const name=KO[p.type]||p.type;
       c.bindTooltip(`${{name}} ${{p.type_score!=null?pct(p.type_score):''}}<br><small>탐지 ${{pct(p.score)}}</small>`,
                     {{permanent:true,direction:'right',offset:[6,0],className:'lb'}});
       c.bindPopup(`<b>${{name}}</b><br>기종 분류 확률 ${{pct(p.type_score)}}<br>탐지(항공기일) 확률 ${{pct(p.score)}}`);
-      return c}})).addTo(map);
+      circ[circ.length-1].push(c); return c}})).addTo(map);
   const lbz=()=>map.getContainer().classList.toggle('nolb', !document.getElementById('cLb').checked || map.getZoom()<0.5);
   map.on('zoomend',lbz); setTimeout(lbz,0);
   const gg=L.layerGroup(m.gt.map(p=>L.marker([-p.y,p.x],{{icon:L.divIcon({{className:'',html:'<div style="color:#22c55e;font:bold 16px sans-serif;margin:-9px 0 0 -5px">＋</div>'}})}})
@@ -100,6 +114,39 @@ IM.forEach((m,i)=>{{
 let lock=false;
 maps.forEach((a,i)=>a.on('move',()=>{{ if(lock||!document.getElementById('cSync').checked) return; lock=true;
   maps.forEach((b,j)=>{{ if(i!==j) b.setView(a.getCenter(),a.getZoom(),{{animate:false}}) }}); lock=false; }}));
+// ── 확인 대상 목록: 기종 불확실 · 탐지 낮음 · (분석관 정답이 있으면) 오탐 의심 · 놓침 의심
+const MATCH_M=10; let cur=IM.length-1, hl=null;
+function items(i){{
+  const m=IM[i], tT=+document.getElementById('sT').value, tD=+document.getElementById('sD').value, R=MATCH_M/m.m_per_unit;
+  const near=(p,arr)=>arr.some(q=>Math.hypot(p.x-q.x,p.y-q.y)<=R), out=[];
+  m.dets.forEach((p,k)=>{{ const why=[];
+    if(p.type_score!=null && p.type_score<tT) why.push(['t1','기종 불확실']);
+    if(p.score<tD) why.push(['t2','탐지 낮음']);
+    if(m.gt.length && !near(p,m.gt)) why.push(['t3','오탐 의심']);
+    if(why.length) out.push({{k,p,why,key:Math.min(p.type_score??1,p.score)-(why.some(w=>w[0]==='t3')?1:0)}}); }});
+  m.gt.forEach(p=>{{ if(!near(p,m.dets)) out.push({{k:-1,p,why:[['t4','놓침 의심']],key:-0.5}}); }});
+  return out.sort((a,b)=>a.key-b.key);
+}}
+function go(i,it){{
+  const map=maps[i]; map.setView([-it.p.y,it.p.x],2.5);
+  if(hl) hl.remove();
+  hl=L.circle([-it.p.y,it.p.x],{{radius:Math.max(5,16/IM[i].m_per_unit),color:'#facc15',weight:3,dashArray:'4 3',fill:false}}).addTo(map);
+  if(it.k>=0) circ[i][it.k].openPopup();
+}}
+function render(){{
+  document.getElementById('tabs').innerHTML=IM.map((m,i)=>`<button class="${{i===cur?'on':''}}" data-i="${{i}}">${{m.title.split(' ·')[0]}}</button>`).join('');
+  document.querySelectorAll('#tabs button').forEach(b=>b.onclick=()=>{{cur=+b.dataset.i; render()}});
+  const L_=items(cur), pct=v=>v==null?'-':Math.round(v*100)+'%';
+  document.getElementById('list').innerHTML=L_.length?L_.map((it,j)=>`<div class="it" data-j="${{j}}"><span class="n">${{j+1}}</span><div>
+    <b>${{KO[it.p.type]||it.p.type}}</b> ${{it.k>=0?`기종 ${{pct(it.p.type_score)}} · 탐지 ${{pct(it.p.score)}}`:'(자동 탐지 없음)'}}<br>
+    ${{it.why.map(w=>`<span class="tag ${{w[0]}}">${{w[1]}}</span>`).join('')}}</div></div>`).join('')
+    :'<div style="padding:10px;color:#666">기준 미달 객체 없음</div>';
+  document.querySelectorAll('#list .it').forEach(d=>d.onclick=()=>go(cur,L_[+d.dataset.j]));
+  const m=IM[cur], c={{}}; L_.forEach(it=>it.why.forEach(w=>c[w[1]]=(c[w[1]]||0)+1));
+  document.getElementById('sum').textContent=`자동 ${{m.dets.length}}대 중 확인 대상 ${{L_.filter(x=>x.k>=0).length}}건`
+    +(m.gt.length?` · 놓침 의심 ${{c['놓침 의심']||0}}건`:' · 분석관 정답 없음(오탐·놓침 미산출)');
+}}
+document.getElementById('sT').onchange=render; document.getElementById('sD').onchange=render; render();
 document.getElementById('cDet').onchange=e=>maps.forEach((m,i)=>e.target.checked?det[i].addTo(m):m.removeLayer(det[i]));
 document.getElementById('cLb').onchange=()=>maps.forEach(m=>m.getContainer().classList.toggle('nolb', !document.getElementById('cLb').checked || m.getZoom()<0.5));
 document.getElementById('cGt').onchange=e=>maps.forEach((m,i)=>e.target.checked?gt[i].addTo(m):m.removeLayer(gt[i]));
