@@ -71,8 +71,9 @@ def main():
         for r in csv.DictReader((a.run.expanduser() / "detections.csv").open(encoding="utf-8-sig")):
             if r.get("cls", "aircraft") != "aircraft" or float(r["score"]) < thr.get(r["site"], a.thr):
                 continue
+            ts = r.get("type_score")
             dets[r["image_id"]].append((float(r["lon"]), float(r["lat"]), r.get("type") or SITE_DEFAULT.get(r["site"], "aircraft"),
-                                        float(r["score"])))
+                                        float(r["score"]), float(ts) if ts not in (None, "") else None))
     imgs = load_images(root, a.sites, None, True)
     gts = {im["id"]: gt_lonlat(gt_dir / f"{im['id']}.geojson", SITE_DEFAULT.get(im["site"], "aircraft")) for im in imgs}
 
@@ -119,7 +120,8 @@ def main():
                     return []
                 p = lonlat_to_px(ds, [q[0] for q in lst], [q[1] for q in lst])
                 return [{"x": round((px - x0) / (x1 - x0) * NORM, 2), "y": round((py - y0) / (x1 - x0) * NORM, 2),
-                         "type": q[2], **({"score": round(q[3], 2)} if len(q) > 3 else {})}
+                         "type": q[2], **({"score": round(q[3], 2)} if len(q) > 3 else {}),
+                         **({"type_score": round(q[4], 2)} if len(q) > 4 and q[4] is not None else {})}
                         for (px, py), q in zip(p, lst) if x0 <= px < x1 and y0 <= py < y1]
             d, g = norm(dets[im["id"]]), norm(gts[im["id"]])
         va = float(im.get("view_angle") or 0)

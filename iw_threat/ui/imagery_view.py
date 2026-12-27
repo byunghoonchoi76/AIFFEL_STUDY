@@ -59,13 +59,16 @@ body{{margin:0;font-family:sans-serif}} .wrap{{display:flex;gap:6px}} .pane{{fle
 padding:2px 8px;border-radius:4px;font-size:13px;font-weight:600}}
 .bar{{font-size:12px;color:#333;padding:6px 2px;display:flex;gap:14px;align-items:center}} .dot{{display:inline-block;width:10px;height:10px;
 border-radius:50%;border:2px solid #fff;margin-right:4px;vertical-align:-1px}} label{{cursor:pointer}}
+.lb{{background:#000b;border:0;box-shadow:none;color:#fff;font:600 11px/1.15 sans-serif;padding:1px 4px;border-radius:3px;white-space:nowrap}}
+.lb:before{{display:none}} .lb small{{font-weight:400;color:#ddd}} .nolb .lb{{display:none}}
 </style><script>{js}</script></head><body>
 <div class="bar"><label><input type="checkbox" id="cDet" checked> 자동 탐지</label>
 <span><span class="dot" style="background:{TYPE_COLOR['fighter']}"></span>전투기</span>
 <span><span class="dot" style="background:{TYPE_COLOR['aircraft_an2']}"></span>An-2</span>
+<label><input type="checkbox" id="cLb" checked> 기종·확률 표기</label>
 <label><input type="checkbox" id="cGt"> 분석관 확인(＋)</label>
 <label><input type="checkbox" id="cSync" checked> 두 화면 같이 움직이기</label>
-<span style="color:#777">휠=확대 · 표적 누르면 기종·점수</span></div>
+<span style="color:#777">표기 = 기종 분류 확률 / 탐지(항공기일) 확률 · 확대하면 표시</span></div>
 <div class="wrap">{''.join(f'<div class="pane"><div class="ttl" id="t{i}"></div><div class="map" id="m{i}"></div></div>' for i in range(n))}</div>
 <script>
 const IM={json.dumps(imgs, ensure_ascii=False)}, KO={json.dumps(TYPE_KO, ensure_ascii=False)}, COL={json.dumps(TYPE_COLOR)};
@@ -75,8 +78,16 @@ IM.forEach((m,i)=>{{
   const map=L.map('m'+i,{{crs:L.CRS.Simple,minZoom:-3,maxZoom:5,zoomSnap:0.25,attributionControl:false}});
   const b=[[-m.h,0],[0,m.w]]; L.imageOverlay(m.src,b).addTo(map); map.fitBounds(b);
   const r=Math.max(2.5, 9/m.m_per_unit/2);          // 약 9m 반경 원 (그림 단위)
-  const dg=L.layerGroup(m.dets.map(p=>L.circle([-p.y,p.x],{{radius:r,color:COL[p.type]||'#eab308',weight:2,fill:false}})
-      .bindPopup((KO[p.type]||p.type)+' · 점수 '+p.score))).addTo(map);
+  const pct=v=>v==null?'-':Math.round(v*100)+'%';
+  const dg=L.layerGroup(m.dets.map(p=>{{
+      const c=L.circle([-p.y,p.x],{{radius:r,color:COL[p.type]||'#eab308',weight:2,fill:false}});
+      const name=KO[p.type]||p.type;
+      c.bindTooltip(`${{name}} ${{p.type_score!=null?pct(p.type_score):''}}<br><small>탐지 ${{pct(p.score)}}</small>`,
+                    {{permanent:true,direction:'right',offset:[6,0],className:'lb'}});
+      c.bindPopup(`<b>${{name}}</b><br>기종 분류 확률 ${{pct(p.type_score)}}<br>탐지(항공기일) 확률 ${{pct(p.score)}}`);
+      return c}})).addTo(map);
+  const lbz=()=>map.getContainer().classList.toggle('nolb', !document.getElementById('cLb').checked || map.getZoom()<0.5);
+  map.on('zoomend',lbz); setTimeout(lbz,0);
   const gg=L.layerGroup(m.gt.map(p=>L.marker([-p.y,p.x],{{icon:L.divIcon({{className:'',html:'<div style="color:#22c55e;font:bold 16px sans-serif;margin:-9px 0 0 -5px">＋</div>'}})}})
       .bindPopup('분석관 확인 · '+(KO[p.type]||p.type))));
   L.control.scale({{imperial:false,metric:true}}); maps.push(map); det.push(dg); gt.push(gg);
@@ -90,6 +101,7 @@ let lock=false;
 maps.forEach((a,i)=>a.on('move',()=>{{ if(lock||!document.getElementById('cSync').checked) return; lock=true;
   maps.forEach((b,j)=>{{ if(i!==j) b.setView(a.getCenter(),a.getZoom(),{{animate:false}}) }}); lock=false; }}));
 document.getElementById('cDet').onchange=e=>maps.forEach((m,i)=>e.target.checked?det[i].addTo(m):m.removeLayer(det[i]));
+document.getElementById('cLb').onchange=()=>maps.forEach(m=>m.getContainer().classList.toggle('nolb', !document.getElementById('cLb').checked || m.getZoom()<0.5));
 document.getElementById('cGt').onchange=e=>maps.forEach((m,i)=>e.target.checked?gt[i].addTo(m):m.removeLayer(gt[i]));
 </script></body></html>"""
 
