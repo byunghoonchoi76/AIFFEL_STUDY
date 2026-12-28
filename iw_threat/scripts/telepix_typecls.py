@@ -31,7 +31,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from telepix_detect import stretch_params, TYPE_KO  # noqa: E402
-from telepix_finetune import gt_points_typed  # noqa: E402
+from telepix_finetune import gt_points_typed, gt_points_raw  # noqa: E402
 
 GSD = 0.5          # 칩은 0.5m 화소 기준으로 다시 맞춤 (영상마다 gsd 가 달라도 크기 기준이 같도록)
 
@@ -64,6 +64,11 @@ def cmd_build(a):
     inv = {r["id"]: r for r in csv.DictReader((root / "_inventory" / "inventory.csv").open(encoding="utf-8-sig")) if r.get("tif")}
     site_default = dict(kv.split("=") for kv in (a.site_default or []))
     rows, per_img = [], defaultdict(lambda: defaultdict(int))
+    bg_dets = defaultdict(list)                          # 영상ID → [(중심x, 중심y, 점수)] 배경 후보
+    for run in [Path(x).expanduser().resolve() for x in (a.bg_run or [])]:
+        for d in csv.DictReader((run / "detections.csv").open(encoding="utf-8-sig")):
+            if d.get("cls", "aircraft") == "aircraft" and float(d["score"]) >= a.bg_thr:
+                bg_dets[d["image_id"]].append(((float(d["x0"]) + float(d["x1"])) / 2, (float(d["y0"]) + float(d["y1"])) / 2, float(d["score"])))
     for p in sorted(gt_dir.glob("*.geojson")):
         iid = p.stem
         if iid not in inv or (a.sites and inv[iid]["site"] not in a.sites):
@@ -79,8 +84,26 @@ def cmd_build(a):
                 chip(ds, x, y, a.chip_m, a.px, st).save(f)
                 rows.append({"image_id": iid, "site": r["site"], "date": r["acquired"][:10], "type": t, "path": str(f)})
                 per_img[iid][t] += 1
+            # 배경(항공기 아님): 정답이 있는 영상에서 어떤 정답 점(헬기 포함)과도 멀리 떨어진 탐지 = 오탐 (건물·장비·도로 등)
+            if bg_dets.get(iid):
+                res = abs(ds.transform.a) or GSD
+                g = np.array([(x, y) for x, y, *_ in gt_points_raw(p, ds)] or [(-1e9, -1e9)], dtype=float)
+                cand = sorted(bg_dets[iid], key=lambda d: -d[2])
+                k = 0
+                for cx, cy, sc in cand:
+                    if k >= a.bg_max_per_image:
+                        break
+                    if np.hypot(g[:, 0] - cx, g[:, 1] - cy).min() * res < a.bg_dist_m:
+                        continue
+                    f = out / "chips" / "background" / f"{iid}_bg{k:03d}.png"
+                    f.parent.mkdir(exist_ok=True)
+                    chip(ds, cx, cy, a.chip_m, a.px, st).save(f)
+                    rows.append({"image_id": iid, "site": r["site"], "date": r["acquired"][:10], "type": "background", "path": str(f)})
+                    per_img[iid]["background"] += 1
+                    k += 1
     if not rows:
         raise SystemExit("칩이 없습니다 (_gt 정답, --types 확인)")
+    classes = list(a.types) + (["background"] if any(r["type"] == "background" for r in rows) else [])
     # 영상 단위 폴드: 소수 기종 수가 많은 영상부터 폴드에 고르게 분배
     minority = min(a.types, key=lambda t: sum(v[t] for v in per_img.values()))
     order = sorted(per_img, key=lambda i: (-per_img[i][minority], -sum(per_img[i].values())))
@@ -100,12 +123,12 @@ def cmd_build(a):
         cnt = defaultdict(int)
         for r in train_rows:
             cnt[r["type"]] += 1
-        top = max(cnt.values())
+        top = max(v for k_, v in cnt.items() if k_ != "background")   # 배경 수는 불리기 기준에서 뺌
         for r in train_rows:                             # 소수 기종은 회전·뒤집기 사본으로 불림 (최대 8배)
             src = Path(r["path"])
             d = dst / "train" / r["type"]
             d.mkdir(parents=True, exist_ok=True)
-            rep = min(8, max(1, round(top / cnt[r["type"]]))) if a.balance else 1
+            rep = (min(8, max(1, round(top / cnt[r["type"]]))) if a.balance else 1) if r["type"] != "background" else 1
             im = Image.open(src)
             augs = [im, im.rotate(90), im.rotate(180), im.rotate(270), im.transpose(Image.FLIP_LEFT_RIGHT),
                     im.transpose(Image.FLIP_TOP_BOTTOM), im.rotate(90).transpose(Image.FLIP_LEFT_RIGHT),
@@ -116,19 +139,19 @@ def cmd_build(a):
             d = dst / "val" / r["type"]
             d.mkdir(parents=True, exist_ok=True)
             (d / Path(r["path"]).name).symlink_to(r["path"])
-        for t in a.types:                                # 빈 클래스 폴더도 만들어 둠(클래스 순서 고정)
+        for t in classes:                                # 빈 클래스 폴더도 만들어 둠(클래스 순서 고정)
             (dst / "train" / t).mkdir(parents=True, exist_ok=True)
             (dst / "val" / t).mkdir(parents=True, exist_ok=True)
 
     for k in range(a.folds):
         make_split(out / f"fold{k}", [r for r in rows if r["fold"] != k], [r for r in rows if r["fold"] == k])
     make_split(out / "full", rows, [r for r in rows if r["fold"] == 0])   # 최종 모델 (val 은 형식상)
-    (out / "build.json").write_text(json.dumps({"types": a.types, "chip_m": a.chip_m, "px": a.px, "folds": a.folds,
+    (out / "build.json").write_text(json.dumps({"types": classes, "chip_m": a.chip_m, "px": a.px, "folds": a.folds,
                                                 "site_default": site_default}, ensure_ascii=False, indent=1), encoding="utf-8")
     tot = defaultdict(int)
     for r in rows:
         tot[r["type"]] += 1
-    print(f"칩 {len(rows)}개: " + ", ".join(f"{TYPE_KO.get(t, t)} {n}" for t, n in sorted(tot.items())))
+    print(f"칩 {len(rows)}개: " + ", ".join(f"{TYPE_KO.get(t, '배경(항공기 아님)' if t == 'background' else t)} {n}" for t, n in sorted(tot.items())))
     for k in range(a.folds):
         ids = [i for i in per_img if fold_of[i] == k]
         c = defaultdict(int)
@@ -142,8 +165,10 @@ def cmd_build(a):
     print(f"저장: {out}")
 
 
-def predict(model, paths, px, device):
+def predict(model, paths, px, device, full=False):
     res = model.predict([str(p) for p in paths], imgsz=px, device=device, verbose=False)
+    if full:                                              # 클래스별 확률 전체
+        return [{model.names[i]: float(v) for i, v in enumerate(r.probs.data.tolist())} for r in res]
     return [(model.names[int(r.probs.top1)], float(r.probs.top1conf)) for r in res]
 
 
@@ -171,11 +196,12 @@ def cmd_train(a):
     lines = []
     if conf:
         types = b["types"]
+        KO_ = {**TYPE_KO, "background": "배경"}
         lines.append(f"\n기종 분류 교차검증 ({b['folds']}폴드, 영상 단위) — 행 = 정답, 열 = 예측")
-        lines.append("  정답\\예측".ljust(12) + "".join(TYPE_KO.get(t, t).rjust(8) for t in types) + "   재현율")
+        lines.append("  정답\\예측".ljust(12) + "".join(KO_.get(t, t).rjust(8) for t in types) + "   재현율")
         for g in types:
             row = [conf.get((g, p_), 0) for p_ in types]
-            lines.append("  " + TYPE_KO.get(g, g).ljust(10) + "".join(str(v).rjust(8) for v in row)
+            lines.append("  " + KO_.get(g, g).ljust(10) + "".join(str(v).rjust(8) for v in row)
                          + f"{conf.get((g, g), 0) / max(sum(row), 1):9.2f}")
         prec = {p_: conf.get((p_, p_), 0) / max(sum(conf.get((g, p_), 0) for g in types), 1) for p_ in types}
         lines.append("  정밀도      " + "".join(f"{prec[p_]:8.2f}" for p_ in types))
@@ -229,24 +255,41 @@ def cmd_apply(a):
                 p = tmp / f"{i}.png"
                 chip(ds, (float(r["x0"]) + float(r["x1"])) / 2, (float(r["y0"]) + float(r["y1"])) / 2, chip_m, px, st).save(p)
                 paths.append(p)
-        for i, (t, c) in zip(idx, predict(model, paths, px, a.device)):
-            rows[i]["type"], rows[i]["type_score"] = t, round(c, 3)
-            n[t] += 1
+        for i, pr in zip(idx, predict(model, paths, px, a.device, full=True)):
+            bg = pr.pop("background", 0.0)
+            t = max(pr, key=pr.get)
+            # 기종 확률 = 항공기라고 볼 때 이 기종일 확률 (배경 확률은 따로 bg_score 로)
+            rows[i]["type"], rows[i]["type_score"] = t, round(pr[t] / max(sum(pr.values()), 1e-9), 3)
+            rows[i]["bg_score"] = round(bg, 3)
+            if bg >= a.drop_bg:
+                rows[i]["_drop"] = True
+                n["background"] += 1
+            else:
+                n[t] += 1
     shutil.rmtree(tmp, ignore_errors=True)
-    for r in rows:
+    dropped = [r for r in rows if r.pop("_drop", False)]
+    rows = [r for r in rows if r not in dropped]
+    for r in rows + dropped:
         r.setdefault("type", "")
         r.setdefault("type_score", "")
+        r.setdefault("bg_score", "")
         if r["type"] is None:
             r["type"] = ""
-    keys = list(rows[0].keys()) if rows else []
+    keys = list(dict.fromkeys(k for r in rows + dropped for k in r))
+    if dropped:                                           # 배경으로 판정해 뺀 탐지 (화면·수량에서 제외, 확인용 보관)
+        with (out / "rejected_bg.csv").open("w", encoding="utf-8-sig", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=keys)
+            w.writeheader()
+            w.writerows(dropped)
     with (out / "detections.csv").open("w", encoding="utf-8-sig", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=keys)
+        w = csv.DictWriter(f, fieldnames=keys, restval="")
         w.writeheader()
         w.writerows(rows)
     for fn in ("run.json", "detections.geojson"):
         if (run / fn).exists():
             shutil.copy2(run / fn, out / fn)
-    print(f"기종 부여 (점수 ≥ {a.thr}): " + ", ".join(f"{TYPE_KO.get(t, t)} {v}" for t, v in sorted(n.items())))
+    print(f"기종 부여 (점수 ≥ {a.thr}): " + ", ".join(f"{TYPE_KO.get(t, '배경→제외' if t == 'background' else t)} {v}" for t, v in sorted(n.items()))
+          + (f"  (배경 확률 ≥ {a.drop_bg} 로 뺀 탐지는 rejected_bg.csv)" if dropped else ""))
     print(f"저장: {out}/detections.csv  → eval 로 기종 평가: python telepix_detect.py eval {root} {out}")
 
 
@@ -265,6 +308,11 @@ def main():
     b.add_argument("--px", type=int, default=128)
     b.add_argument("--folds", type=int, default=4)
     b.add_argument("--no-balance", dest="balance", action="store_false", help="소수 기종 불리기 끄기")
+    b.add_argument("--bg-run", type=Path, nargs="*",
+                   help="탐지 결과 폴더: 정답이 있는 영상에서 정답 점과 먼 탐지를 '배경(항공기 아님)' 클래스로 추가 (오탐 거르기)")
+    b.add_argument("--bg-thr", type=float, default=0.3, help="배경 후보로 쓸 최소 탐지 점수")
+    b.add_argument("--bg-dist-m", type=float, default=10, help="정답 점에서 이 거리(m) 이상 떨어진 탐지만 배경으로")
+    b.add_argument("--bg-max-per-image", type=int, default=40, help="영상당 배경 칩 최대 수 (점수 높은 것부터)")
     b.add_argument("--overwrite", action="store_true")
     b.set_defaults(func=cmd_build)
     t = sp.add_parser("train", help="폴드별 학습·평가 + 최종 모델")
@@ -288,6 +336,7 @@ def main():
     p.add_argument("--thr", type=float, default=0.3, help="기종을 붙일 최소 탐지 점수")
     p.add_argument("--chip-m", type=float, default=36)
     p.add_argument("--px", type=int, default=128)
+    p.add_argument("--drop-bg", type=float, default=0.5, help="배경 클래스가 있는 모델: 배경 확률이 이 이상이면 탐지에서 뺌")
     p.add_argument("--build-json", type=Path, help="build 폴더의 build.json (칩 범위·크기를 학습 때와 맞춤). 없으면 --chip-m/--px")
     p.add_argument("--device", default="0")
     p.set_defaults(func=cmd_apply)
