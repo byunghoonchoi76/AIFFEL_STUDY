@@ -73,7 +73,8 @@ def main():
                 continue
             ts = r.get("type_score")
             dets[r["image_id"]].append((float(r["lon"]), float(r["lat"]), r.get("type") or SITE_DEFAULT.get(r["site"], "aircraft"),
-                                        float(r["score"]), float(ts) if ts not in (None, "") else None))
+                                        float(r["score"]), float(ts) if ts not in (None, "") else None,
+                                        tuple(float(r[k]) for k in ("x0", "y0", "x1", "y1")) if r.get("x0") not in (None, "") else None))
     imgs = load_images(root, a.sites, None, True)
     gts = {im["id"]: gt_lonlat(gt_dir / f"{im['id']}.geojson", SITE_DEFAULT.get(im["site"], "aircraft")) for im in imgs}
 
@@ -121,7 +122,11 @@ def main():
                 p = lonlat_to_px(ds, [q[0] for q in lst], [q[1] for q in lst])
                 return [{"x": round((px - x0) / (x1 - x0) * NORM, 2), "y": round((py - y0) / (x1 - x0) * NORM, 2),
                          "type": q[2], **({"score": round(q[3], 2)} if len(q) > 3 else {}),
-                         **({"type_score": round(q[4], 2)} if len(q) > 4 and q[4] is not None else {})}
+                         **({"type_score": round(q[4], 2)} if len(q) > 4 and q[4] is not None else {}),
+                         # 탐지 박스(원본 화소 → 그림 좌표): 모델이 예측한 실제 크기·위치
+                         **({"box": [round((q[5][0] - x0) / (x1 - x0) * NORM, 2), round((q[5][1] - y0) / (x1 - x0) * NORM, 2),
+                                     round((q[5][2] - x0) / (x1 - x0) * NORM, 2), round((q[5][3] - y0) / (x1 - x0) * NORM, 2)]}
+                            if len(q) > 5 and q[5] else {})}
                         for (px, py), q in zip(p, lst) if x0 <= px < x1 and y0 <= py < y1]
             d, g = norm(dets[im["id"]]), norm(gts[im["id"]])
         va = float(im.get("view_angle") or 0)

@@ -57,7 +57,7 @@ def _viewer_html(pair: list[dict], height: int) -> str:
 body{{margin:0;font-family:sans-serif}} .wrap{{display:flex;gap:6px}} .pane{{flex:1;position:relative}}
 .map{{height:{height - 40}px;background:#111;border-radius:6px}} .ttl{{position:absolute;z-index:999;right:8px;top:6px;background:#fffd;
 padding:2px 8px;border-radius:4px;font-size:13px;font-weight:600}}
-.bar{{font-size:12px;color:#333;padding:6px 2px;display:flex;gap:14px;align-items:center}} .dot{{display:inline-block;width:10px;height:10px;
+.bar{{font-size:12px;color:#333;padding:6px 2px;display:flex;flex-wrap:wrap;gap:4px 14px;align-items:center}} .bar>*{{white-space:nowrap}} .dot{{display:inline-block;width:10px;height:10px;
 border-radius:50%;border:2px solid #fff;margin-right:4px;vertical-align:-1px}} label{{cursor:pointer}}
 .lb{{background:#000b;border:0;box-shadow:none;color:#fff;font:600 11px/1.15 sans-serif;padding:1px 4px;border-radius:3px;white-space:nowrap}}
 .lb:before{{display:none}} .lb small{{font-weight:400;color:#ddd}} .lb.wk{{background:#7f1d1dcc}} .nolb .lb{{display:none}}
@@ -77,7 +77,7 @@ font-size:11px;color:#fff}} .t1{{background:#f59e0b}} .t2{{background:#64748b}} 
 <label><input type="checkbox" id="cLb" checked> 기종·확률 표기</label>
 <label><input type="checkbox" id="cGt"> 분석관 확인(＋)</label>
 <label><input type="checkbox" id="cSync" checked> 두 화면 같이 움직이기</label>
-<span style="color:#777">표기 = 최종 확률(항공기일 확률 × 기종 확률) · 점선·?·빨강 = 탐지 낮음 · 확대하면 표시</span></div>
+<span style="color:#777">표기 = 최종 확률(탐지 × 기종) · 점선·? = 탐지 낮음</span></div>
 <div class="main"><div class="wrap" style="display:flex;gap:6px">{''.join(f'<div class="pane"><div class="ttl" id="t{i}"></div><div class="map" id="m{i}"></div></div>' for i in range(n))}</div>
 <div class="side"><h4>확인 대상 목록</h4>
 <div class="opt">기종 확률 &lt; <select id="sT"><option>0.7</option><option selected>0.8</option><option>0.9</option></select>
@@ -99,7 +99,8 @@ IM.forEach((m,i)=>{{
   const dg=L.layerGroup(m.dets.map(p=>{{
       // 최종 확률 = 항공기일 확률(탐지) × 그 중 이 기종일 확률(분류). 분류 모델은 '배경' 선택지가 없어 오탐에도 높게 나오므로 단독 표기 안 함
       const fin=p.score*(p.type_score??1), weak=p.score<LOW_DET;
-      const c=L.circle([-p.y,p.x],{{radius:r,color:COL[p.type]||'#eab308',weight:weak?1.5:2,dashArray:weak?'3 3':null,fill:false}});
+      const sty={{color:COL[p.type]||'#eab308',weight:weak?1.5:2,dashArray:weak?'3 3':null,fill:false}};
+      const c=p.box?L.rectangle([[-p.box[1],p.box[0]],[-p.box[3],p.box[2]]],sty):L.circle([-p.y,p.x],{{...sty,radius:r}});
       const name=KO[p.type]||p.type;
       c.bindTooltip(`${{name}}${{weak?'?':''}} ${{pct(fin)}}`,{{permanent:true,direction:'right',offset:[6,0],className:'lb'+(weak?' wk':'')}});
       c.bindPopup(`<b>${{name}}${{weak?' (탐지 낮음 — 확인 필요)':''}}</b><br>최종 확률 ${{pct(fin)}}<br>`+
@@ -185,6 +186,6 @@ def imagery_panel(area: str, as_of: str | None) -> bool:
         st.dataframe(pd.DataFrame([{"촬영일": r["acquired"][:10], "경사(°)": r["view_angle"], "자동 수량": _counts(r["auto"]),
                                     "분석관 확인": _counts(r["confirmed"]), "확인 필요": r["review"] or ""} for r in rows]),
                      use_container_width=True, hide_index=True)
-    st.caption("자동 탐지 원(점수 기준 이상)과 분석관 확인 ＋를 겹쳐 비교 · 두 영상은 같은 범위로 잘라 같은 위치끼리 맞춤 · "
+    st.caption("자동 탐지 박스(점수 기준 이상)과 분석관 확인 ＋를 겹쳐 비교 · 두 영상은 같은 범위로 잘라 같은 위치끼리 맞춤 · "
                "영상은 장비 내부 자료로만 표시(외부 전송 없음)")
     return True
