@@ -204,6 +204,58 @@ def wait_api(api, tries=24, delay=5):
     raise SystemExit(f"API 가 응답하지 않습니다 ({api}/health). docker compose ps / docker compose logs --tail 50 api 확인")
 
 
+SITE_KO = {"gwail": "과일", "taetan": "태탄", "chodo": "초도", "goampo": "고암포", "haeju": "해주", "sagot": "사곶"}
+
+
+def cmd_demo(a):
+    """지역별로 표적을 넣고 촬영일마다 평가 → share 모드 result.json (+ targets.json). 영상 패널은 IMAGERY_UI_DIR 로 따로 연결."""
+    d = a.dir.expanduser().resolve()
+    rows = json.loads((d / "targets.json").read_text(encoding="utf-8"))
+    mp = d / "meta.json"
+    is_auto = (json.loads(mp.read_text(encoding="utf-8")).get("source") == "auto") if mp.exists() else False
+    label = a.label or ("자동 탐지" if is_auto else "분석관 확인")
+    out_root = (a.out or d.parent.parent / "_demo").expanduser().resolve()
+    api = a.api.rstrip("/")
+    wait_api(api)
+    by_area = defaultdict(list)
+    for r in rows:
+        by_area[r["area_id"]].append(r)
+    for area, rs in sorted(by_area.items()):
+        http("DELETE", f"{api}/targets?area_id={area}")
+        http("POST", f"{api}/targets", [{k: v for k, v in r.items() if k not in LOCAL_KEYS} for r in rs])
+        dates = sorted({parse_ts(r["observed_at"]) for r in rs})
+        last = dates[-1]
+        series, final = [], {}
+        for t in dates:
+            as_of = (t + timedelta(hours=1)).isoformat()
+            r = http("POST", f"{api}/assess", {"area_id": area, "as_of": as_of, "explain": False,
+                                               "window_days": a.window_days, "baseline_days": a.baseline_days})
+            probs = {h["name"]: h["probability"] for h in r["hypotheses"]}
+            day = (t.date() - last.date()).days
+            series.append({"day": day, "as_of": as_of, "grade": r["grade"], "confidence": r["confidence"],
+                           "top_threat": r["top_hypothesis"], "probabilities": probs,
+                           "threats": {h["hypothesis_id"]: h["threat"] for h in r["hypotheses"]},
+                           "indicators": sorted({c["indicator_id"] for h in r["hypotheses"] for c in h["contributions"]}),
+                           "n_indicators": len(r["hypotheses"][0]["contributions"]), "elapsed_s": r.get("elapsed_s")})
+            final = r
+            print(f"  {area} {t.date()}  {r['grade']}  {r['top_hypothesis']} {max(probs.values()):.0%}  "
+                  f"징후 {' '.join(series[-1]['indicators']) or '-'}")
+        site = area[4:].lower() if area.upper().startswith("TPX-") else area
+        sid = f"tpx_{site}_{'auto' if is_auto else 'confirmed'}"
+        o = out_root / sid
+        o.mkdir(parents=True, exist_ok=True)
+        res = {"scenario": {"id": sid, "name": f"텔레픽스 실영상 — {SITE_KO.get(site, site)} ({label})", "area_id": area,
+                            "real_imagery": True, "meta": {}},
+               "series": series, "final": final, "evaluation": {}}
+        (o / "result.json").write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
+        tj = [{"area_id": area, "observed_at": r["observed_at"], "equipment_type": r["equipment_type"], "count": r["count"],
+               "lat": r.get("lat"), "lon": r.get("lon"), "image_ref": r.get("image_ref"),
+               "day": (parse_ts(r["observed_at"]).date() - last.date()).days} for r in rs]
+        (o / "targets.json").write_text(json.dumps(tj, ensure_ascii=False), encoding="utf-8")
+        print(f"저장: {o}/result.json")
+    print(f"\n시연 화면에 연결: -v {out_root}:/app/demo_tpx:ro -e DEMO_DIR=demo:demo_tpx")
+
+
 def cmd_assess(a):
     d = a.dir.expanduser().resolve()
     rows = json.loads((d / "targets.json").read_text(encoding="utf-8"))
@@ -308,6 +360,14 @@ def main():
                    help="z 를 못 구할 때(평시 관측 2회 이하) 평시 대비 증감 비율이 이 이상이면 '확인 필요' 표시")
     s.add_argument("--min-baseline", type=int, default=2, help="평가 전에 필요한 이전 관측 횟수 (그 전까지는 기준선 수집)")
     s.set_defaults(func=cmd_assess)
+    m = sp.add_parser("demo", help="시연 화면(share 모드)에서 열 수 있는 result.json 만들기 (지역별 촬영일 평가 추이)")
+    m.add_argument("dir", type=Path, help="targets.json 이 있는 폴더 (예: _system/confirmed_type)")
+    m.add_argument("--api", default="http://localhost:8080")
+    m.add_argument("--window-days", type=int, default=30)
+    m.add_argument("--baseline-days", type=int, default=3650)
+    m.add_argument("--label", default=None, help="시나리오 이름에 붙일 표시 (기본: 분석관 확인 / 자동 탐지)")
+    m.add_argument("--out", type=Path, help="기본: <영상 폴더>/_demo  (영상 파생 결과이므로 저장소에 넣지 말 것)")
+    m.set_defaults(func=cmd_demo)
     a = ap.parse_args()
     a.func(a)
 

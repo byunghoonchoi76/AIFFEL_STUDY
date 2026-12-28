@@ -21,7 +21,11 @@ TRACK_KO = {'watchcon': '워치콘(정보감시태세)', 'defcon': '데프콘(�
 API = os.environ.get("API_URL", "http://localhost:8080")
 # 읽기 전용 공유 모드: 외부 시연용. 합성 결과 파일만 열람, 업로드·API 호출·피드백 저장 없음
 SHARE = os.environ.get("SHARE_MODE", "").strip().lower() in ("1", "true", "yes", "on")
-DEMO_DIR = Path(os.environ.get("DEMO_DIR", Path(__file__).resolve().parents[1] / "demo"))
+DEMO_DIR = Path(os.environ.get("DEMO_DIR", Path(__file__).resolve().parents[1] / "demo").__str__().split(":")[0])
+# 여러 폴더를 ':' 로 이어 지정 가능 (예: demo:demo_tpx — 텔레픽스 실영상 결과는 장비 내부 폴더를 따로 연결)
+DEMO_DIRS = [Path(x) for x in str(os.environ.get("DEMO_DIR", DEMO_DIR)).split(":") if x]
+# 시연 화면에서 위성영상 패널 표시: 장비 내부(SSH 터널) 시연에서만 켬. 외부 공유 링크(share_demo.sh 터널)에는 켜지 말 것
+SHARE_IMAGERY = os.environ.get("SHARE_IMAGERY", "").strip().lower() in ("1", "true", "yes", "on")
 st.set_page_config(page_title="징후·위협도 분석", layout="wide", page_icon="🛰")
 st.markdown("""<style>
 :root{--ink:#18202c;--sub:#5b6575;--line:#e3e6eb;--soft:#f6f7f9;--navy:#1f3a68;--up:#c0392b;--down:#2e86c1}
@@ -132,8 +136,9 @@ if SHARE and os.environ.get("SHARE_PASSWORD"):
 with st.sidebar:
     st.markdown("### 징후·위협도 분석")
     if SHARE:
-        st.caption("읽기 전용 공유 화면 · 합성 시나리오(가상 부대·좌표)")
-        files = sorted(DEMO_DIR.glob("*/result.json"), key=lambda f: (f.parent.name != "rus_analog_nk", f.parent.name))
+        st.caption("읽기 전용 공유 화면 · 합성 시나리오(가상 부대·좌표)" + (" + 텔레픽스 실영상(장비 내부 전용)" if SHARE_IMAGERY else ""))
+        files = sorted((f for d_ in DEMO_DIRS for f in d_.glob("*/result.json")),
+                       key=lambda f: (f.parent.name.startswith("tpx_"), f.parent.name != "rus_analog_nk", f.parent.name))
         if os.environ.get("DEMO_RESULT"):
             files = [Path(os.environ["DEMO_RESULT"])] + [f for f in files if f.resolve() != Path(os.environ["DEMO_RESULT"]).resolve()]
         names = {f: (json.loads(f.read_text(encoding="utf-8")).get("scenario") or {}).get("name", f.parent.name) for f in files}
@@ -357,10 +362,13 @@ with tabs[1]:
 
 # ───────────────────────── 3. 상황·변화 ─────────────────────────
 with tabs[2]:
-    if mode == "실시간 평가(API)":
+    _sc = data.get("scenario") or {}
+    _img_args = ((area, as_of) if mode == "실시간 평가(API)" else
+                 (_sc.get("area_id", ""), (data.get("assess") or {}).get("as_of")) if SHARE and SHARE_IMAGERY and _sc.get("real_imagery") else None)
+    if _img_args:
         try:
             from ui.imagery_view import imagery_panel
-            imagery_panel(area, as_of)
+            imagery_panel(*_img_args)
         except Exception as e:  # noqa: BLE001  영상 자료가 없거나 깨져도 나머지 화면은 표시
             st.caption(f"위성영상 판독 근거를 불러오지 못했습니다 ({e})")
     if data.get("points") or data.get("garrisons"):

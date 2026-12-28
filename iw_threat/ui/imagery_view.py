@@ -90,6 +90,9 @@ IM.forEach((m,i)=>{{
   document.getElementById('t'+i).textContent=m.title;
   const map=L.map('m'+i,{{crs:L.CRS.Simple,minZoom:-3,maxZoom:5,zoomSnap:0.25,attributionControl:false}});
   const b=[[-m.h,0],[0,m.w]]; L.imageOverlay(m.src,b).addTo(map); map.fitBounds(b);
+  // 숨겨진 탭에서 그려지면 크기가 0이라 축소된 채로 보임 → 크기가 생기면 다시 맞춤
+  let fitted=false; new ResizeObserver(()=>{{ map.invalidateSize(); if(!fitted && map.getSize().x>50){{ map.fitBounds(b); fitted=true; }} }})
+      .observe(map.getContainer());
   const r=Math.max(2.5, 9/m.m_per_unit/2);          // 약 9m 반경 원 (그림 단위)
   const pct=v=>v==null?'-':Math.round(v*100)+'%';
   circ.push([]);
