@@ -60,7 +60,7 @@ padding:2px 8px;border-radius:4px;font-size:13px;font-weight:600}}
 .bar{{font-size:12px;color:#333;padding:6px 2px;display:flex;gap:14px;align-items:center}} .dot{{display:inline-block;width:10px;height:10px;
 border-radius:50%;border:2px solid #fff;margin-right:4px;vertical-align:-1px}} label{{cursor:pointer}}
 .lb{{background:#000b;border:0;box-shadow:none;color:#fff;font:600 11px/1.15 sans-serif;padding:1px 4px;border-radius:3px;white-space:nowrap}}
-.lb:before{{display:none}} .lb small{{font-weight:400;color:#ddd}} .nolb .lb{{display:none}}
+.lb:before{{display:none}} .lb small{{font-weight:400;color:#ddd}} .lb.wk{{background:#7f1d1dcc}} .nolb .lb{{display:none}}
 .main{{display:flex;gap:6px}} .wrap{{flex:1;min-width:0}} .side{{width:290px;height:{height - 40}px;display:flex;flex-direction:column;
 border:1px solid #e5e7eb;border-radius:6px;font-size:12px}} .side h4{{margin:0;padding:6px 8px;font-size:13px;border-bottom:1px solid #eee}}
 .side .opt{{padding:4px 8px;border-bottom:1px solid #eee;color:#555}} .side select{{font-size:12px}}
@@ -77,7 +77,7 @@ font-size:11px;color:#fff}} .t1{{background:#f59e0b}} .t2{{background:#64748b}} 
 <label><input type="checkbox" id="cLb" checked> 기종·확률 표기</label>
 <label><input type="checkbox" id="cGt"> 분석관 확인(＋)</label>
 <label><input type="checkbox" id="cSync" checked> 두 화면 같이 움직이기</label>
-<span style="color:#777">표기 = 기종 분류 확률 / 탐지(항공기일) 확률 · 확대하면 표시</span></div>
+<span style="color:#777">표기 = 최종 확률(항공기일 확률 × 기종 확률) · 점선·?·빨강 = 탐지 낮음 · 확대하면 표시</span></div>
 <div class="main"><div class="wrap" style="display:flex;gap:6px">{''.join(f'<div class="pane"><div class="ttl" id="t{i}"></div><div class="map" id="m{i}"></div></div>' for i in range(n))}</div>
 <div class="side"><h4>확인 대상 목록</h4>
 <div class="opt">기종 확률 &lt; <select id="sT"><option>0.7</option><option selected>0.8</option><option>0.9</option></select>
@@ -85,7 +85,7 @@ font-size:11px;color:#fff}} .t1{{background:#f59e0b}} .t2{{background:#64748b}} 
 <div class="tabs" id="tabs"></div><div id="list"></div><div class="sum" id="sum"></div></div></div>
 <script>
 const IM={json.dumps(imgs, ensure_ascii=False)}, KO={json.dumps(TYPE_KO, ensure_ascii=False)}, COL={json.dumps(TYPE_COLOR)};
-const maps=[], det=[], gt=[], circ=[];
+const maps=[], det=[], gt=[], circ=[], LOW_DET=0.6;
 IM.forEach((m,i)=>{{
   document.getElementById('t'+i).textContent=m.title;
   const map=L.map('m'+i,{{crs:L.CRS.Simple,minZoom:-3,maxZoom:5,zoomSnap:0.25,attributionControl:false}});
@@ -97,11 +97,13 @@ IM.forEach((m,i)=>{{
   const pct=v=>v==null?'-':Math.round(v*100)+'%';
   circ.push([]);
   const dg=L.layerGroup(m.dets.map(p=>{{
-      const c=L.circle([-p.y,p.x],{{radius:r,color:COL[p.type]||'#eab308',weight:2,fill:false}});
+      // 최종 확률 = 항공기일 확률(탐지) × 그 중 이 기종일 확률(분류). 분류 모델은 '배경' 선택지가 없어 오탐에도 높게 나오므로 단독 표기 안 함
+      const fin=p.score*(p.type_score??1), weak=p.score<LOW_DET;
+      const c=L.circle([-p.y,p.x],{{radius:r,color:COL[p.type]||'#eab308',weight:weak?1.5:2,dashArray:weak?'3 3':null,fill:false}});
       const name=KO[p.type]||p.type;
-      c.bindTooltip(`${{name}} ${{p.type_score!=null?pct(p.type_score):''}}<br><small>탐지 ${{pct(p.score)}}</small>`,
-                    {{permanent:true,direction:'right',offset:[6,0],className:'lb'}});
-      c.bindPopup(`<b>${{name}}</b><br>기종 분류 확률 ${{pct(p.type_score)}}<br>탐지(항공기일) 확률 ${{pct(p.score)}}`);
+      c.bindTooltip(`${{name}}${{weak?'?':''}} ${{pct(fin)}}`,{{permanent:true,direction:'right',offset:[6,0],className:'lb'+(weak?' wk':'')}});
+      c.bindPopup(`<b>${{name}}${{weak?' (탐지 낮음 — 확인 필요)':''}}</b><br>최종 확률 ${{pct(fin)}}<br>`+
+                  `<small>항공기일 확률(탐지) ${{pct(p.score)}}<br>항공기라면 ${{name}}일 확률(분류) ${{pct(p.type_score)}}</small>`);
       circ[circ.length-1].push(c); return c}})).addTo(map);
   const lbz=()=>map.getContainer().classList.toggle('nolb', !document.getElementById('cLb').checked || map.getZoom()<0.5);
   map.on('zoomend',lbz); setTimeout(lbz,0);
@@ -141,7 +143,7 @@ function render(){{
   document.querySelectorAll('#tabs button').forEach(b=>b.onclick=()=>{{cur=+b.dataset.i; render()}});
   const L_=items(cur), pct=v=>v==null?'-':Math.round(v*100)+'%';
   document.getElementById('list').innerHTML=L_.length?L_.map((it,j)=>`<div class="it" data-j="${{j}}"><span class="n">${{j+1}}</span><div>
-    <b>${{KO[it.p.type]||it.p.type}}</b> ${{it.k>=0?`기종 ${{pct(it.p.type_score)}} · 탐지 ${{pct(it.p.score)}}`:'(자동 탐지 없음)'}}<br>
+    <b>${{KO[it.p.type]||it.p.type}}</b> ${{it.k>=0?`최종 ${{pct(it.p.score*(it.p.type_score??1))}} <small style="color:#777">(탐지 ${{pct(it.p.score)}} · 기종 ${{pct(it.p.type_score)}})</small>`:'(자동 탐지 없음)'}}<br>
     ${{it.why.map(w=>`<span class="tag ${{w[0]}}">${{w[1]}}</span>`).join('')}}</div></div>`).join('')
     :'<div style="padding:10px;color:#666">기준 미달 객체 없음</div>';
   document.querySelectorAll('#list .it').forEach(d=>d.onclick=()=>go(cur,L_[+d.dataset.j]));
